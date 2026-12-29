@@ -1,0 +1,2590 @@
+#!/usr/bin/env python3
+"""dn-drm - Widevine DRM downloader sidecar for dn-cli.
+
+Pipeline:
+  yt-dlp --allow-unplayable-formats  ->  PSSH / KID extraction
+  pywidevine license exchange        ->  content keys
+  ffmpeg -decryption_key (or mp4decrypt)  ->  clear media  ->  remux
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+TOOL_NAME = "dn-drm"
+VERSION = "1.0.0"
+
+WIDEVINE_SYSTEM_ID = bytes.fromhex("edef8ba979d64acea3c827dcd51d21ed")
+WIDEVINE_SYSTEM_ID_STR = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+DEFAULT_CONFIG_PATH = "~/.config/aria2/drm.json"
+DEFAULT_CDM_DIR = "~/.config/aria2/cdm"
+DEFAULT_OUTPUT_DIR = "~/Downloads"
+DEFAULT_FORMAT = "bv*+ba/b"
+DEFAULT_TEMPLATE = "%(title,id)s [%(id)s]__fmt_%(format_id)s.%(ext)s"
+DRM_VENV_DIR = "~/.local/share/dn-cli/venv"
+DEFAULT_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+FMT_MARKER = "__fmt_"
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_MOOV_BYTES = 256 * 1024 * 1024
+
+# --- Site integrations -----------------------------------------------------
+ABWAAB_HOSTS = ("abwaab.com",)
+ABWAAB_GATEWAY = "https://gw.abgateway.com"
+VDOCIPHER_META_BASE = "https://dev.vdocipher.com/api/meta"
+VDOCIPHER_SDK = "VdoWeb/2.7.4"
+VDOCIPHER_ORIGIN = "https://player.vdocipher.com"
+BROWSER_NAMES = ("firefox", "chrome", "chromium", "brave", "edge")
+
+
+CONTAINER_BOXES = {
+    b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf",
+    b"udta", b"mvex", b"moof", b"traf", b"mfra", b"sinf", b"schi",
+}
+MP4_FAMILY_EXTS = {"mp4", "m4v", "m4a", "mov", "m4s"}
+SKIP_FILE_SUFFIXES = (".part", ".ytdl", ".tmp", ".json", ".txt")
+
+QUIET = False
+VERBOSE = False
+
+
+class DrmError(Exception):
+    pass
+
+
+def log(msg: str) -> None:
+    if not QUIET:
+        print(f"[dn-drm] {msg}", file=sys.stderr, flush=True)
+
+
+def debug(msg: str) -> None:
+    if VERBOSE and not QUIET:
+        print(f"[dn-drm:debug] {msg}", file=sys.stderr, flush=True)
+
+
+def expand_path(value: str) -> str:
+    return os.path.expanduser(os.path.expandvars(str(value)))
+
+
+def dedupe_str(items: Sequence[str]) -> List[str]:
+    seen = set()
+    out = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def dedupe_bytes(items: Sequence[bytes]) -> List[bytes]:
+    seen = set()
+    out = []
+    for item in items:
+        key = hashlib.sha256(item).digest()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def normalize_kid(value: str) -> str:
+    text = re.sub(r"(?i)^(?:urn:uuid:|0x)", "", str(value).strip())
+    cleaned = re.sub(r"[^0-9a-fA-F]", "", text).lower()
+    if len(cleaned) != 32:
+        raise DrmError(f"invalid KID (expected 32 hex characters): {value}")
+    return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Tool resolution
+# ---------------------------------------------------------------------------
+
+def resolve_binary(name: str, override: Optional[str], env_name: str, extra_paths: Sequence[str]) -> str:
+    if override:
+        candidate = expand_path(override)
+        if os.path.sep in candidate:
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+            raise DrmError(f"{name} not executable: {candidate}")
+        found = shutil.which(candidate)
+        if found:
+            return found
+        raise DrmError(f"{name} not found in PATH: {candidate}")
+    env_val = os.environ.get(env_name)
+    if env_val:
+        candidate = expand_path(env_val)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+        found = shutil.which(candidate)
+        if found:
+            return found
+        raise DrmError(f"{name} from {env_name} is not executable: {candidate}")
+    for path in extra_paths:
+        candidate = expand_path(path)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which(name)
+    if found:
+        return found
+    raise DrmError(f"{name} not found. Install it via ./install.sh or 'dn update'")
+
+
+def resolve_ytdlp(settings: Dict[str, Any]) -> str:
+    return resolve_binary(
+        "yt-dlp",
+        settings.get("yt_dlp"),
+        "DN_YTDLP",
+        ["~/.local/bin/yt-dlp"],
+    )
+
+
+def resolve_ffmpeg(settings: Dict[str, Any]) -> str:
+    return resolve_binary(
+        "ffmpeg",
+        settings.get("ffmpeg"),
+        "DN_FFMPEG",
+        ["~/.local/bin/ffmpeg"],
+    )
+
+
+def js_runtime_args() -> List[str]:
+    deno_bin = expand_path("~/.deno/bin")
+    if os.path.isdir(deno_bin):
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        if deno_bin not in path_parts:
+            os.environ["PATH"] = deno_bin + os.pathsep + os.environ.get("PATH", "")
+    for runtime in ("deno", "node", "bun"):
+        if shutil.which(runtime):
+            return ["--js-runtimes", runtime, "--remote-components", "ejs:github"]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config(path_arg: Optional[str]) -> Tuple[Dict[str, Any], str]:
+    path = expand_path(
+        path_arg
+        or os.environ.get("DN_DRM_CONFIG")
+        or DEFAULT_CONFIG_PATH
+    )
+    if not os.path.isfile(path):
+        return {}, path
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = handle.read().strip()
+    except OSError as exc:
+        raise DrmError(f"cannot read config {path}: {exc}") from exc
+    if not raw:
+        return {}, path
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise DrmError(f"invalid JSON in config {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise DrmError(f"config {path} must contain a JSON object")
+    return data, path
+
+
+def resolve_service(cfg: Dict[str, Any], url: Optional[str]) -> Dict[str, Any]:
+    if not url:
+        return {}
+    services = cfg.get("services")
+    if not isinstance(services, dict):
+        return {}
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    best_key = ""
+    best_val: Dict[str, Any] = {}
+    for key, val in services.items():
+        if not isinstance(val, dict):
+            continue
+        k = str(key).strip()
+        if not k:
+            continue
+        if "://" in k:
+            if url.startswith(k) or url.rstrip("/") == k.rstrip("/"):
+                if len(k) > len(best_key):
+                    best_key, best_val = k, val
+            continue
+        khost = k.lower().split(":")[0]
+        if host and (host == khost or host.endswith("." + khost)):
+            if len(khost) > len(best_key):
+                best_key, best_val = khost, val
+    return best_val
+
+
+def parse_headers_value(value: Any) -> Dict[str, str]:
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return {str(k): str(v) for k, v in value.items()}
+    text = str(value).strip()
+    if not text:
+        return {}
+    if text.startswith("@"):
+        file_path = expand_path(text[1:])
+        try:
+            with open(file_path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            raise DrmError(f"cannot read headers file {file_path}: {exc}") from exc
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise DrmError(f"license headers must be JSON or @file: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise DrmError("license headers must be a JSON object")
+    return {str(k): str(v) for k, v in obj.items()}
+
+
+def make_settings(args: argparse.Namespace, cfg: Dict[str, Any], url: Optional[str]) -> Dict[str, Any]:
+    service = resolve_service(cfg, url) if url else {}
+    merged: Dict[str, Any] = {}
+    for source in (cfg, service):
+        for key, value in source.items():
+            if key != "services":
+                merged[key] = value
+
+    def apply(key: str, cli_value: Any, env_name: Optional[str] = None) -> None:
+        if cli_value is not None:
+            merged[key] = cli_value
+        elif env_name and os.environ.get(env_name) is not None:
+            merged[key] = os.environ[env_name]
+
+    apply("output_dir", args.output_dir, "DN_DRM_OUTPUT_DIR")
+    apply("cdm", args.cdm, "DN_DRM_CDM")
+    apply("license_url", args.license_url, "DN_DRM_LICENSE_URL")
+    apply("license_command", args.license_command, "DN_DRM_LICENSE_COMMAND")
+    apply("license_cookies", args.license_cookies, "DN_DRM_LICENSE_COOKIES")
+    apply("license_type", args.license_type)
+    apply("format", args.format)
+    apply("template", args.template)
+    apply("cookies", args.cookies, "DN_DRM_COOKIES")
+    apply("cookies_from_browser", args.cookies_from_browser, "DN_DRM_COOKIES_FROM_BROWSER")
+    apply("work_dir", args.work_dir)
+    apply("ffmpeg", args.ffmpeg)
+    apply("yt_dlp", args.yt_dlp)
+    apply("license_headers", args.license_headers)
+    apply("keys_out", args.keys_out)
+    apply("manifest_url", args.manifest_url)
+    apply("job_id", args.job_id)
+    apply("login_email", getattr(args, "login_email", None), "DN_ABWAAB_EMAIL")
+    apply("login_password", getattr(args, "login_password", None), "DN_ABWAAB_PASSWORD")
+    if args.timeout is not None:
+        merged["timeout"] = args.timeout
+
+    merged["output_dir"] = expand_path(str(merged.get("output_dir") or DEFAULT_OUTPUT_DIR))
+    merged["format"] = str(merged.get("format") or DEFAULT_FORMAT)
+    merged["template"] = str(merged.get("template") or DEFAULT_TEMPLATE)
+    merged["license_type"] = str(merged.get("license_type") or "STREAMING").upper()
+    if merged["license_type"] not in ("STREAMING", "OFFLINE", "AUTOMATIC"):
+        raise DrmError(f"invalid license_type: {merged['license_type']}")
+    try:
+        merged["timeout"] = float(merged.get("timeout") or 30.0)
+    except (TypeError, ValueError) as exc:
+        raise DrmError(f"invalid timeout: {merged.get('timeout')!r}") from exc
+    merged["license_headers"] = parse_headers_value(merged.get("license_headers"))
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# ISOBMFF / PSSH / tenc parsing
+# ---------------------------------------------------------------------------
+
+def iter_boxes(data: bytes, start: int = 0, end: Optional[int] = None):
+    if end is None:
+        end = len(data)
+    pos = start
+    while pos + 8 <= end:
+        size = struct.unpack_from(">I", data, pos)[0]
+        btype = data[pos + 4:pos + 8]
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = struct.unpack_from(">Q", data, pos + 8)[0]
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            break
+        yield btype, pos, header, size
+        pos += size
+
+
+def parse_pssh_payload(payload: bytes) -> Optional[Dict[str, Any]]:
+    if len(payload) < 20:
+        return None
+    version = payload[0]
+    system_id = payload[4:20]
+    offset = 20
+    kids: List[str] = []
+    if version > 0:
+        if len(payload) < 24:
+            return None
+        count = struct.unpack_from(">I", payload, 20)[0]
+        offset = 24
+        for _ in range(min(count, 128)):
+            if offset + 16 > len(payload):
+                break
+            kids.append(payload[offset:offset + 16].hex())
+            offset += 16
+    init_data = b""
+    if offset + 4 <= len(payload):
+        data_size = struct.unpack_from(">I", payload, offset)[0]
+        offset += 4
+        init_data = payload[offset:offset + min(data_size, len(payload) - offset)]
+    if not kids and init_data:
+        kids = extract_kids_from_init_data(init_data)
+    return {
+        "version": version,
+        "system_id": system_id,
+        "kids": kids,
+        "init_data": init_data,
+    }
+
+
+def read_varint(data: bytes, pos: int) -> Tuple[Optional[int], int]:
+    result = 0
+    shift = 0
+    while pos < len(data) and shift < 70:
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, pos
+        shift += 7
+    return None, pos
+
+
+def extract_kids_from_init_data(data: bytes) -> List[str]:
+    kids: List[str] = []
+    pos = 0
+    try:
+        while pos < len(data):
+            key, next_pos = read_varint(data, pos)
+            if key is None:
+                break
+            pos = next_pos
+            field, wire = key >> 3, key & 7
+            if wire == 0:
+                _, pos = read_varint(data, pos)
+            elif wire == 1:
+                pos += 8
+            elif wire == 2:
+                length, pos = read_varint(data, pos)
+                if length is None or pos + length > len(data):
+                    break
+                chunk = data[pos:pos + length]
+                pos += length
+                if field == 2 and length == 16:
+                    kids.append(chunk.hex())
+            elif wire == 5:
+                pos += 4
+            else:
+                break
+    except Exception:
+        pass
+    return kids
+
+
+def widevine_init_data_kids_strict(data: bytes) -> List[str]:
+    """Parse WidevineCencHeader protobuf strictly; empty list if malformed."""
+    if not data:
+        return []
+    kids: List[str] = []
+    pos = 0
+    while pos < len(data):
+        key, next_pos = read_varint(data, pos)
+        if key is None or next_pos <= pos:
+            return []
+        pos = next_pos
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            value, pos = read_varint(data, pos)
+            if value is None:
+                return []
+        elif wire == 1:
+            pos += 8
+        elif wire == 2:
+            length, next_pos = read_varint(data, pos)
+            if length is None or next_pos + length > len(data):
+                return []
+            chunk = data[next_pos:next_pos + length]
+            pos = next_pos + length
+            if field == 2 and length == 16:
+                kids.append(chunk.hex())
+        elif wire == 5:
+            pos += 4
+        else:
+            return []
+        if pos > len(data):
+            return []
+    if pos != len(data) or not kids:
+        return []
+    return kids
+
+
+def make_pssh_box(init_data: bytes, version: int = 0) -> bytes:
+    body = (
+        bytes([version, 0, 0, 0])
+        + WIDEVINE_SYSTEM_ID
+        + struct.pack(">I", len(init_data))
+        + init_data
+    )
+    return struct.pack(">I", len(body) + 8) + b"pssh" + body
+
+
+def widevine_init_data_for_kids(kids: Sequence[str]) -> bytes:
+    out = bytearray()
+    for kid in kids:
+        raw = bytes.fromhex(normalize_kid(kid))
+        out += b"\x12" + bytes([len(raw)]) + raw
+    return bytes(out)
+
+
+def make_pssh_from_kids(kids: Sequence[str]) -> bytes:
+    return make_pssh_box(widevine_init_data_for_kids(kids))
+
+
+def b64decode_loose(text: str) -> bytes:
+    cleaned = re.sub(r"\s+", "", text)
+    cleaned += "=" * (-len(cleaned) % 4)
+    return base64.b64decode(cleaned)
+
+
+def normalize_pssh_blob(blob: bytes, depth: int = 0, allow_raw: bool = True) -> List[bytes]:
+    """Turn a PSSH box, base64 PSSH, or raw WidevineCencHeader into Widevine PSSH boxes."""
+    if not blob or depth > 2:
+        return []
+    result: List[bytes] = []
+    looks_like_box = (
+        len(blob) >= 8
+        and blob[4:8] in (b"pssh", b"moov", b"ftyp", b"trak", b"mdia", b"minf", b"stbl", b"sinf", b"schi", b"stsd", b"moof", b"traf")
+    )
+    if looks_like_box:
+        found_box = False
+
+        def walk(start: int, end: int, level: int = 0) -> None:
+            nonlocal found_box
+            if level > 10:
+                return
+            for btype, pos, header, size in iter_boxes(blob, start, end):
+                found_box = True
+                if btype == b"pssh":
+                    payload = blob[pos + header:pos + size]
+                    info = parse_pssh_payload(payload)
+                    if info and info["system_id"] == WIDEVINE_SYSTEM_ID:
+                        result.append(blob[pos:pos + size])
+                elif btype in CONTAINER_BOXES:
+                    walk(pos + header, pos + size, level + 1)
+
+        walk(0, len(blob))
+        if result or found_box:
+            return dedupe_bytes(result)
+
+    if depth == 0:
+        try:
+            text = blob.decode("ascii").strip()
+        except UnicodeDecodeError:
+            text = ""
+        if text and len(text) >= 16 and re.fullmatch(r"[A-Za-z0-9+/=\s]+", text):
+            try:
+                decoded = b64decode_loose(text)
+            except (binascii.Error, ValueError):
+                decoded = b""
+            if decoded:
+                nested = normalize_pssh_blob(decoded, depth + 1, allow_raw)
+                if nested:
+                    return nested
+
+    if allow_raw and len(blob) >= 16 and widevine_init_data_kids_strict(blob):
+        return [make_pssh_box(blob)]
+    return []
+
+
+def parse_tenc(payload: bytes) -> Optional[Dict[str, Any]]:
+    if len(payload) < 24:
+        return None
+    version = payload[0]
+    offset = 4
+    reserved = payload[offset]
+    pattern = payload[offset + 1]
+    offset += 2
+    crypt_byte_block = 0
+    skip_byte_block = 0
+    if version > 0:
+        crypt_byte_block = pattern >> 4
+        skip_byte_block = pattern & 0x0F
+    is_protected = payload[offset]
+    offset += 1
+    iv_size = payload[offset]
+    offset += 1
+    kid = payload[offset:offset + 16].hex()
+    offset += 16
+    constant_iv = b""
+    if is_protected and iv_size == 0 and offset < len(payload):
+        iv_len = payload[offset]
+        offset += 1
+        constant_iv = payload[offset:offset + iv_len]
+    return {
+        "version": version,
+        "reserved": reserved,
+        "is_protected": bool(is_protected),
+        "iv_size": iv_size,
+        "kid": kid,
+        "crypt_byte_block": crypt_byte_block,
+        "skip_byte_block": skip_byte_block,
+        "constant_iv": constant_iv,
+    }
+
+
+def parse_moov_into(data: bytes, result: Dict[str, Any]) -> None:
+    def walk(start: int, end: int, depth: int = 0) -> None:
+        if depth > 14:
+            return
+        for btype, pos, header, size in iter_boxes(data, start, end):
+            payload_start = pos + header
+            payload_end = pos + size
+            if btype == b"pssh":
+                info = parse_pssh_payload(data[payload_start:payload_end])
+                if info and info["system_id"] == WIDEVINE_SYSTEM_ID:
+                    result["pssh"].append(data[pos:payload_end])
+                    result["kids"].extend(info.get("kids") or [])
+                    result["kids"].extend(extract_kids_from_init_data(info.get("init_data") or b""))
+            elif btype == b"tenc":
+                info = parse_tenc(data[payload_start:payload_end])
+                if info and info.get("is_protected"):
+                    result["protected"] = True
+                    if info.get("kid"):
+                        result["kids"].append(info["kid"])
+            elif btype == b"schm":
+                if payload_end - payload_start >= 12:
+                    scheme = data[payload_start + 4:payload_start + 8]
+                    try:
+                        result["schemes"].append(scheme.decode("ascii"))
+                    except UnicodeDecodeError:
+                        pass
+            elif btype == b"hdlr":
+                if payload_end - payload_start >= 12:
+                    handler = data[payload_start + 8:payload_start + 12]
+                    try:
+                        name = handler.decode("ascii").strip("\x00 ")
+                        if name:
+                            result["handlers"].append(name)
+                    except UnicodeDecodeError:
+                        pass
+            elif btype in CONTAINER_BOXES:
+                walk(payload_start, payload_end, depth + 1)
+            elif btype == b"stsd":
+                if payload_end - payload_start >= 8:
+                    walk(payload_start + 8, payload_end, depth + 1)
+            elif btype == b"encv":
+                if payload_end - payload_start > 78:
+                    walk(payload_start + 78, payload_end, depth + 1)
+            elif btype == b"enca":
+                if payload_end - payload_start > 28:
+                    walk(payload_start + 28, payload_end, depth + 1)
+
+    walk(0, len(data))
+
+
+def inspect_media_file(path: str) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "path": path,
+        "pssh": [],
+        "kids": [],
+        "schemes": [],
+        "handlers": [],
+        "protected": False,
+        "drm": False,
+    }
+    try:
+        file_size = os.path.getsize(path)
+    except OSError:
+        return result
+    moovs: List[bytes] = []
+    try:
+        with open(path, "rb") as handle:
+            pos = 0
+            while pos + 8 <= file_size:
+                handle.seek(pos)
+                head = handle.read(16)
+                if len(head) < 8:
+                    break
+                size = struct.unpack_from(">I", head, 0)[0]
+                btype = head[4:8]
+                header = 8
+                if size == 1:
+                    if len(head) < 16:
+                        break
+                    size = struct.unpack_from(">Q", head, 8)[0]
+                    header = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < header or pos + size > file_size:
+                    break
+                if btype == b"moov" and size <= MAX_MOOV_BYTES:
+                    handle.seek(pos)
+                    moovs.append(handle.read(size))
+                pos += size
+    except OSError as exc:
+        raise DrmError(f"cannot read {path}: {exc}") from exc
+
+    for moov in moovs:
+        parse_moov_into(moov, result)
+    if not moovs and file_size <= MAX_MOOV_BYTES:
+        try:
+            with open(path, "rb") as handle:
+                parse_moov_into(handle.read(), result)
+        except OSError:
+            pass
+
+    result["pssh"] = dedupe_bytes(result["pssh"])
+    result["kids"] = dedupe_str(result["kids"])
+    result["schemes"] = dedupe_str(result["schemes"])
+    result["handlers"] = dedupe_str(result["handlers"])
+    result["drm"] = bool(result["pssh"] or result["kids"] or result["protected"])
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Manifest parsing and HTTP
+# ---------------------------------------------------------------------------
+
+def set_header(headers: Dict[str, str], key: str, value: str) -> None:
+    for existing in list(headers):
+        if existing.lower() == key.lower():
+            del headers[existing]
+    headers[key] = str(value)
+
+
+def merge_headers(base: Dict[str, str], extra: Optional[Dict[str, str]]) -> Dict[str, str]:
+    merged = dict(base)
+    if extra:
+        for key, value in extra.items():
+            set_header(merged, str(key), str(value))
+    return merged
+
+
+def netscape_cookie_header(path: str, host: str) -> str:
+    pairs: List[str] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                line = raw_line.rstrip("\r\n")
+                if not line:
+                    continue
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 7:
+                    continue
+                domain, _flag, _cpath, _secure, _expiry, name, value = parts[:7]
+                bare = domain.lstrip(".").lower()
+                target = host.lower().split(":")[0]
+                if bare and not (target == bare or target.endswith("." + bare)):
+                    continue
+                pairs.append(f"{name}={value}")
+    except OSError:
+        return ""
+    return "; ".join(pairs)
+
+
+def http_request(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    data: Optional[bytes] = None,
+    timeout: float = 30.0,
+    max_bytes: int = MAX_MANIFEST_BYTES,
+) -> Tuple[int, bytes, Any]:
+    base_headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
+    merged = merge_headers(base_headers, headers)
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers=merged,
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(max_bytes + 1)
+            if len(body) > max_bytes:
+                body = body[:max_bytes]
+            return response.status, body, response.headers
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read()[:2048]
+        except Exception:
+            body = b""
+        return exc.code, body, exc.headers
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return 0, str(reason).encode("utf-8", "replace"), None
+
+
+def parse_mpd_pssh(text: str) -> Tuple[List[bytes], List[str]]:
+    boxes: List[bytes] = []
+    kids: List[str] = []
+    for match in re.finditer(r'default_KID\s*=\s*"([^"]+)"', text):
+        try:
+            kids.append(normalize_kid(match.group(1)))
+        except DrmError:
+            pass
+    pssh_re = re.compile(
+        r"<(?:[A-Za-z0-9_.-]+:)?pssh\b[^>]*>\s*([^<]+?)\s*</(?:[A-Za-z0-9_.-]+:)?pssh>",
+        re.IGNORECASE,
+    )
+    for match in pssh_re.finditer(text):
+        raw = match.group(1).strip()
+        try:
+            blob = b64decode_loose(raw)
+        except (binascii.Error, ValueError):
+            continue
+        boxes.extend(normalize_pssh_blob(blob))
+    return boxes, dedupe_str(kids)
+
+
+def parse_attr_list(line: str) -> Dict[str, str]:
+    attrs: Dict[str, str] = {}
+    for match in re.finditer(r'([A-Za-z0-9-]+)=("[^"]*"|[^,]*)', line):
+        value = match.group(2).strip()
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = value[1:-1]
+        attrs[match.group(1).upper()] = value
+    return attrs
+
+
+def parse_hls_pssh(text: str, headers: Dict[str, str], timeout: float) -> Tuple[List[bytes], List[str]]:
+    boxes: List[bytes] = []
+    kids: List[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        upper = stripped.upper()
+        if not (upper.startswith("#EXT-X-KEY:") or upper.startswith("#EXT-X-SESSION-KEY:")):
+            continue
+        attrs = parse_attr_list(stripped.split(":", 1)[1])
+        keyformat = attrs.get("KEYFORMAT", "").lower()
+        uri = attrs.get("URI", "")
+        is_widevine = WIDEVINE_SYSTEM_ID_STR in keyformat or "widevine" in keyformat
+        if attrs.get("KEYID"):
+            try:
+                kids.append(normalize_kid(attrs["KEYID"]))
+            except DrmError:
+                pass
+        if not is_widevine and not uri.lower().startswith("data:"):
+            continue
+        if uri.lower().startswith("data:"):
+            header, _, payload = uri.partition(",")
+            try:
+                if ";base64" in header.lower():
+                    blob = b64decode_loose(urllib.parse.unquote(payload))
+                else:
+                    blob = urllib.parse.unquote_to_bytes(payload)
+            except (binascii.Error, ValueError):
+                continue
+            boxes.extend(normalize_pssh_blob(blob))
+        elif uri.startswith(("http://", "https://")):
+            status, body, _ = http_request(uri, headers=headers, timeout=timeout)
+            if status == 200 and body:
+                boxes.extend(normalize_pssh_blob(body))
+    return boxes, dedupe_str(kids)
+
+
+def parse_manifest_pssh(blob: bytes, headers: Dict[str, str], timeout: float) -> Tuple[List[bytes], List[str]]:
+    if not blob:
+        return [], []
+    direct = normalize_pssh_blob(blob, allow_raw=False)
+    if direct:
+        kids: List[str] = []
+        for box in direct:
+            info = parse_pssh_payload(box[8:])
+            if info:
+                kids.extend(info.get("kids") or [])
+        return direct, dedupe_str(kids)
+    text = blob.decode("utf-8", "replace")
+    if "#EXTM3U" in text or "#EXT-X-KEY" in text:
+        return parse_hls_pssh(text, headers, timeout)
+    stripped = text.lstrip()
+    if "ContentProtection" in text or "<MPD" in text or stripped.startswith("<?xml"):
+        return parse_mpd_pssh(text)
+    return [], []
+
+
+def manifest_request_headers(
+    settings: Dict[str, Any],
+    base_headers: Optional[Dict[str, str]],
+    url: str,
+) -> Dict[str, str]:
+    headers = {"User-Agent": DEFAULT_UA}
+    if base_headers:
+        for key, value in base_headers.items():
+            if key.lower() in ("cookie", "host", "content-length"):
+                continue
+            set_header(headers, key, value)
+    cookie_file = settings.get("cookies")
+    if cookie_file:
+        cookie_path = expand_path(str(cookie_file))
+        if os.path.isfile(cookie_path):
+            host = urllib.parse.urlparse(url).hostname or ""
+            cookie = netscape_cookie_header(cookie_path, host)
+            if cookie:
+                set_header(headers, "Cookie", cookie)
+    extra = settings.get("extra_http_headers")
+    if isinstance(extra, dict):
+        for key, value in extra.items():
+            set_header(headers, str(key), str(value))
+    elif isinstance(extra, (list, tuple)):
+        for item in extra:
+            text = str(item)
+            if ":" in text:
+                key, value = text.split(":", 1)
+                set_header(headers, key.strip(), value.strip())
+    return headers
+
+
+def discover_manifest_pssh(
+    candidates: Sequence[str],
+    settings: Dict[str, Any],
+    base_headers: Optional[Dict[str, str]] = None,
+) -> Tuple[List[bytes], List[str], List[str]]:
+    all_boxes: List[bytes] = []
+    all_kids: List[str] = []
+    tried: List[str] = []
+    timeout = float(settings.get("timeout") or 30.0)
+    for url in dedupe_str(list(candidates)):
+        if not url.startswith(("http://", "https://")):
+            continue
+        tried.append(url)
+        headers = manifest_request_headers(settings, base_headers, url)
+        status, body, _ = http_request(url, headers=headers, timeout=timeout)
+        if status != 200 or not body:
+            debug(f"manifest fetch failed ({status}): {url}")
+            continue
+        boxes, kids = parse_manifest_pssh(body, headers, timeout)
+        all_boxes.extend(boxes)
+        all_kids.extend(kids)
+        if all_boxes:
+            break
+    return dedupe_bytes(all_boxes), dedupe_str(all_kids), tried
+
+
+def extract_manifest_candidates(info: Dict[str, Any]) -> List[str]:
+    candidates: List[str] = []
+
+    def add(url: Any) -> None:
+        if isinstance(url, str) and url.startswith(("http://", "https://")) and url not in candidates:
+            candidates.append(url)
+
+    def scan(obj: Any) -> None:
+        if not isinstance(obj, dict):
+            return
+        add(obj.get("manifest_url"))
+        for fmt in obj.get("formats") or []:
+            if not isinstance(fmt, dict):
+                continue
+            add(fmt.get("manifest_url"))
+            fragments = fmt.get("fragments")
+            if (
+                isinstance(fragments, list)
+                and fragments
+                and isinstance(fragments[0], dict)
+                and len(fragments[0]) == 1
+            ):
+                (key, value), = fragments[0].items()
+                if key in ("url", "path"):
+                    add(value)
+        for entry in obj.get("entries") or []:
+            scan(entry)
+
+    scan(info)
+    return candidates[:8]
+
+
+def has_drm_in_info(info: Any, depth: int = 0) -> bool:
+    if depth > 8:
+        return False
+    if isinstance(info, list):
+        return any(has_drm_in_info(item, depth + 1) for item in info)
+    if not isinstance(info, dict):
+        return False
+    for key in ("_has_drm", "has_drm"):
+        value = info.get(key)
+        if value and value != "no":
+            return True
+    for key in ("formats", "entries", "requested_formats", "requested_downloads"):
+        value = info.get(key)
+        if isinstance(value, (list, dict)) and has_drm_in_info(value, depth + 1):
+            return True
+    return False
+
+
+def looks_like_manifest_url(url: str) -> bool:
+    return bool(re.search(r"\.(mpd|m3u8)(\?|#|$)", url, re.IGNORECASE))
+
+
+def parse_keys_argument(values: Optional[Sequence[str]]) -> Dict[str, str]:
+    keys: Dict[str, str] = {}
+    for raw in values or []:
+        text = str(raw).strip()
+        if ":" not in text:
+            raise DrmError(f"--key expects KID:KEY, got: {raw}")
+        kid_part, key_part = text.split(":", 1)
+        kid = normalize_kid(kid_part)
+        key = re.sub(r"[^0-9a-fA-F]", "", key_part).lower()
+        if len(key) != 32:
+            raise DrmError(f"invalid KEY for {kid} (expected 32 hex characters)")
+        keys[kid] = key
+    return keys
+
+
+def parse_pssh_argument(value: str) -> Tuple[List[bytes], List[str]]:
+    text = str(value).strip()
+    if text.startswith("@"):
+        with open(expand_path(text[1:]), "rb") as handle:
+            blob = handle.read()
+    else:
+        blob = text.encode("utf-8")
+    boxes = normalize_pssh_blob(blob)
+    if not boxes:
+        raise DrmError("--pssh could not be parsed as a Widevine PSSH")
+    kids: List[str] = []
+    for box in boxes:
+        parsed = parse_pssh_payload(box[8:])
+        if parsed:
+            kids.extend(parsed.get("kids") or [])
+            kids.extend(extract_kids_from_init_data(parsed.get("init_data") or b""))
+    return boxes, dedupe_str(kids)
+
+
+# ---------------------------------------------------------------------------
+# Site integrations: abwaab (VdoCipher)
+# ---------------------------------------------------------------------------
+
+def is_abwaab_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or host.endswith("." + h) for h in ABWAAB_HOSTS)
+
+
+def abwaab_request_headers(access_token: Optional[str] = None) -> Dict[str, str]:
+    headers = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "ar,en;q=0.9",
+        "Origin": "https://abwaab.com",
+        "Referer": "https://abwaab.com/",
+        "platform": "web",
+        "sec-ch-ua": '"Chromium";v="131", "Not_A Brand";v="24"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Linux"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+    }
+    if access_token:
+        headers["x-access-token"] = access_token
+    return headers
+
+
+def parse_abwaab_ids(url: str) -> Tuple[Optional[str], Optional[str]]:
+    path = urllib.parse.urlparse(url).path
+    program = None
+    lesson = None
+    m_prog = re.search(r"/program/(\d+)", path)
+    if m_prog:
+        program = m_prog.group(1)
+    m_lesson = re.search(r"/lesson/(\d+)", path)
+    if m_lesson:
+        lesson = m_lesson.group(1)
+    if not lesson:
+        m_query = re.search(r"[?&](?:lesson|lesson_id)=(\d+)", url)
+        if m_query:
+            lesson = m_query.group(1)
+    return program, lesson
+
+
+def decode_playback_info(playback_info: str) -> Dict[str, Any]:
+    try:
+        raw = b64decode_loose(urllib.parse.unquote(playback_info))
+        obj = json.loads(raw.decode("utf-8", "replace"))
+        if isinstance(obj, dict):
+            return obj
+    except (binascii.Error, ValueError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def fetch_abwaab_lesson(program: str, lesson: str, access_token: Optional[str], timeout: float) -> Dict[str, Any]:
+    query = f"content/lesson?id={lesson}&item_type=lesson&program_id={program}"
+    url = f"{ABWAAB_GATEWAY}/{query}"
+    headers = abwaab_request_headers(access_token)
+    status, body, _ = http_request(url, headers=headers, timeout=timeout)
+    if status != 200 or not body:
+        raise DrmError(
+            f"abwaab gateway returned HTTP {status} for lesson {lesson} "
+            "(Cloudflare block or invalid session)"
+        )
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except json.JSONDecodeError as exc:
+        raise DrmError(f"abwaab gateway returned non-JSON: {exc}") from exc
+    items = payload.get("data") or []
+    if not items:
+        raise DrmError(f"abwaab gateway returned no lesson data (key: {payload.get('message_key')})")
+    return items[0]
+
+
+def fetch_vdocipher_meta(video_id: str, otp: str, timeout: float) -> Dict[str, Any]:
+    url = f"{VDOCIPHER_META_BASE}/{video_id}?otp={urllib.parse.quote(otp)}"
+    headers = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "*/*",
+        "vdo-sdk": VDOCIPHER_SDK,
+        "Origin": VDOCIPHER_ORIGIN,
+        "Referer": VDOCIPHER_ORIGIN + "/",
+    }
+    status, body, _ = http_request(url, headers=headers, timeout=timeout)
+    if status != 200 or not body:
+        raise DrmError(f"VdoCipher meta returned HTTP {status} (expired/invalid otp?)")
+    try:
+        return json.loads(body.decode("utf-8", "replace"))
+    except json.JSONDecodeError as exc:
+        raise DrmError(f"VdoCipher meta returned non-JSON: {exc}") from exc
+
+
+def resolve_abwaab_source(url: str, settings: Dict[str, Any], access_token: Optional[str]) -> Dict[str, Any]:
+    timeout = float(settings.get("timeout") or 30.0)
+    program, lesson = parse_abwaab_ids(url)
+    if not lesson:
+        raise DrmError("could not parse lesson id from abwaab URL")
+    if not program:
+        raise DrmError("could not parse program id from abwaab URL")
+    log(f"abwaab: resolving lesson {lesson} (program {program})")
+    lesson_obj = fetch_abwaab_lesson(program, lesson, access_token, timeout)
+
+    if not lesson_obj.get("is_user_authorized"):
+        raise DrmError(
+            "lesson is not authorized for this session — log in on abwaab and pass "
+            "--cookies-from-browser firefox (or --cookies file) so the access-token is sent"
+        )
+    lesson_url = str(lesson_obj.get("lesson_url") or "")
+    if not lesson_url:
+        raise DrmError(
+            "abwaab returned an empty lesson_url — the account may not be subscribed "
+            "to this program, or the session/access-token is stale"
+        )
+
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(lesson_url).query)
+    otp = (query.get("otp") or [None])[0]
+    playback_info = (query.get("playbackInfo") or query.get("playback_info") or [None])[0]
+    if not otp:
+        raise DrmError("lesson_url has no otp parameter")
+    if not playback_info:
+        raise DrmError("lesson_url has no playbackInfo parameter")
+
+    pbi = decode_playback_info(playback_info)
+    video_id = pbi.get("videoId") or pbi.get("video_id")
+    if not video_id:
+        thumb = str(lesson_obj.get("thumbnail_url") or "")
+        m = re.search(r"/poster/([A-Za-z0-9]+)\.", thumb)
+        if m:
+            video_id = m.group(1)
+    if not video_id:
+        raise DrmError("could not determine VdoCipher video id from playbackInfo")
+
+    meta = fetch_vdocipher_meta(video_id, otp, timeout)
+    dash = meta.get("dash") or {}
+    manifest_url = dash.get("manifest") or ""
+    servers = dash.get("licenseServers") or {}
+    license_url = ""
+    if isinstance(servers, dict):
+        for key in ("com.widevine.alpha", "widevine", "com.widevine"):
+            if servers.get(key):
+                license_url = str(servers[key])
+                break
+        if not license_url:
+            for value in servers.values():
+                if value:
+                    license_url = str(value)
+                    break
+    if not manifest_url:
+        raise DrmError("VdoCipher meta has no dash.manifest URL")
+    if not license_url:
+        raise DrmError("VdoCipher meta has no Widevine license server")
+    # The player strips this suffix before handing the URL to Shaka:
+    # licenseServers["com.widevine.alpha"].replace("/wv/:authToken", "")
+    license_url = license_url.replace("/wv/:authToken", "")
+
+    title = str(lesson_obj.get("title_ar") or lesson_obj.get("title_en") or f"lesson-{lesson}")
+    log(f"abwaab: manifest ready ({video_id}); license server configured")
+    return {
+        "video_id": str(video_id),
+        "otp": otp,
+        "playback_info": playback_info,
+        "manifest_url": manifest_url,
+        "license_url": license_url,
+        "title": title,
+        "lesson": lesson,
+        "program": program,
+        "clipstat_session": str(meta.get("clipstatSession") or uuid.uuid4()),
+    }
+
+
+def sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', " ", str(name))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:120] or "video"
+
+
+def prepare_abwaab(settings: Dict[str, Any], url: str) -> Dict[str, Any]:
+    token = resolve_access_token(settings)
+    if token:
+        log("abwaab: using account access token")
+    src = resolve_abwaab_source(url, settings, token)
+    settings["manifest_url"] = src["manifest_url"]
+    settings["license_url"] = src["license_url"]
+    settings["vdocipher_otp"] = src["otp"]
+    settings["vdocipher_video_id"] = src["video_id"]
+    settings["vdocipher_playback_info"] = src["playback_info"]
+    settings["vdocipher_csid"] = src["clipstat_session"]
+    settings["vdocipher_href"] = "https://abwaab.com/"
+    settings["extra_http_headers"] = [
+        f"Referer: {VDOCIPHER_ORIGIN}/",
+        f"Origin: {VDOCIPHER_ORIGIN}",
+    ]
+    base = sanitize_filename(src["title"])
+    settings["template"] = f"{base} [%(id)s]__fmt_%(format_id)s.%(ext)s"
+    settings["_abwaab_source"] = src
+    return src
+
+
+def vdocipher_meta1(otp: str) -> str:
+    # Mirrors the player: last 4 chars of otp reversed + hex(0b1101111) headless.
+    tail = otp[-4:][::-1] if len(otp) >= 4 else otp[::-1]
+    return tail + "6f"
+
+
+def fetch_vdocipher_license(challenge: bytes, settings: Dict[str, Any]) -> bytes:
+    url = str(settings.get("license_url") or "")
+    if not url:
+        raise DrmError("no VdoCipher license URL configured")
+    otp = str(settings.get("vdocipher_otp") or "")
+    license_request = base64.b64encode(challenge).decode("ascii").replace("_", "/").replace("-", "+")
+    # Mirrors the VdoCipher player request filter: the token starts as
+    # embedInfo.mediaInfo ({playbackInfo, otp}) plus signature/href/tech/csId,
+    # then licenseRequest/tech/meta1 are written onto it.
+    token_obj: Dict[str, Any] = {}
+    if settings.get("vdocipher_playback_info"):
+        token_obj["playbackInfo"] = settings["vdocipher_playback_info"]
+    token_obj["otp"] = otp
+    if settings.get("vdocipher_signature"):
+        token_obj["signature"] = settings["vdocipher_signature"]
+    token_obj["href"] = str(settings.get("vdocipher_href") or "https://abwaab.com/")
+    token_obj["tech"] = "wv"
+    token_obj["csId"] = str(settings.get("vdocipher_csid") or uuid.uuid4())
+    token_obj["licenseRequest"] = license_request
+    token_obj["meta1"] = vdocipher_meta1(otp)
+    token = base64.urlsafe_b64encode(json.dumps(token_obj).encode("utf-8")).decode("ascii")
+    body = json.dumps({"token": token}).encode("utf-8")
+    headers = {
+        "User-Agent": DEFAULT_UA,
+        "content-type": "application/json; charset=utf-8",
+        "vdo-sdk": VDOCIPHER_SDK,
+        "Origin": VDOCIPHER_ORIGIN,
+        "Referer": VDOCIPHER_ORIGIN + "/",
+    }
+    log("requesting VdoCipher license")
+    status, resp, _ = http_request(
+        url, headers=headers, data=body,
+        timeout=float(settings.get("timeout") or 30.0),
+        max_bytes=64 * 1024 * 1024,
+    )
+    if status < 200 or status >= 300:
+        raise DrmError(f"VdoCipher license server returned HTTP {status}: {resp[:300]!r}")
+    try:
+        obj = json.loads(resp.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        obj = None
+    if isinstance(obj, dict):
+        lic = obj.get("license") or obj.get("licenseResponse")
+        if not lic:
+            raise DrmError(f"VdoCipher license response has no license field: {resp[:300]!r}")
+        return b64decode_loose(str(lic))
+    return normalize_license_payload(resp)
+
+
+# ---------------------------------------------------------------------------
+# Browser cookies
+# ---------------------------------------------------------------------------
+
+def firefox_cookie_dbs() -> List[str]:
+    dbs: List[str] = []
+    for root in (
+        "~/.mozilla/firefox",
+        "~/snap/firefox/common/.mozilla/firefox",
+        "~/.var/app/org.mozilla.firefox/.mozilla/firefox",
+    ):
+        base = expand_path(root)
+        if os.path.isdir(base):
+            dbs += glob.glob(os.path.join(base, "*", "cookies.sqlite"))
+    dbs.sort(key=lambda p: (0 if "default-release" in p else 1, p))
+    return dbs
+
+
+def chromium_cookie_dbs(browser: str) -> List[str]:
+    roots = {
+        "chrome": [
+            "~/.config/google-chrome",
+            "~/.config/google-chrome-beta",
+            "~/.config/google-chrome-unstable",
+        ],
+        "chromium": [
+            "~/.config/chromium",
+            "~/snap/chromium/common/chromium",
+            "~/.var/app/org.chromium.Chromium/config/chromium",
+        ],
+        "brave": [
+            "~/.config/BraveSoftware/Brave-Browser",
+            "~/.config/BraveSoftware/Brave-Browser-Beta",
+            "~/snap/brave/common/.config/BraveSoftware/Brave-Browser",
+            "~/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser",
+        ],
+        "edge": [
+            "~/.config/microsoft-edge",
+            "~/.config/microsoft-edge-beta",
+        ],
+    }.get(browser, [])
+    dbs: List[str] = []
+    for root in roots:
+        for path in glob.glob(os.path.join(expand_path(root), "*", "Cookies")):
+            dbs.append(path)
+    dbs.sort(key=lambda p: (0 if os.path.basename(os.path.dirname(p)) == "Default" else 1, p))
+    return dbs
+
+
+def _host_matches(cookie_host: str, host: str) -> bool:
+    ch = cookie_host.lstrip(".").lower()
+    host = host.lower()
+    return bool(ch) and (host == ch or host.endswith("." + ch))
+
+
+def _copy_sqlite_bundle(db: str) -> str:
+    """Safely copy an SQLite DB plus any WAL/SHM sidecars into a private temp file."""
+    with tempfile.NamedTemporaryFile(prefix="dn-drm-ck-", suffix=".sqlite", delete=False) as tf:
+        tmp = tf.name
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    shutil.copyfile(db, tmp)
+    for ext in ("-wal", "-shm"):
+        sidecar = db + ext
+        if os.path.isfile(sidecar):
+            try:
+                shutil.copyfile(sidecar, tmp + ext)
+            except OSError:
+                pass
+    return tmp
+
+
+def _remove_sqlite_bundle(tmp: Optional[str]) -> None:
+    if not tmp:
+        return
+    for path in (tmp, tmp + "-wal", tmp + "-shm"):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def read_browser_cookies(browser: str, host: str) -> Dict[str, str]:
+    """Return {name: value} for cookies matching host from a real browser profile."""
+    result: Dict[str, str] = {}
+    browser = (browser or "").lower()
+    if browser == "firefox":
+        for db in firefox_cookie_dbs():
+            tmp = None
+            try:
+                tmp = _copy_sqlite_bundle(db)
+                conn = sqlite3.connect(tmp)
+                try:
+                    for chost, name, value in conn.execute(
+                        "SELECT host, name, value FROM moz_cookies"
+                    ):
+                        if _host_matches(chost, host) and name not in result:
+                            result[name] = value
+                finally:
+                    conn.close()
+            except (sqlite3.Error, OSError):
+                continue
+            finally:
+                _remove_sqlite_bundle(tmp)
+            if result:
+                break
+    else:
+        for db in chromium_cookie_dbs(browser):
+            tmp = None
+            try:
+                tmp = _copy_sqlite_bundle(db)
+                conn = sqlite3.connect(tmp)
+                try:
+                    for chost, name, value in conn.execute(
+                        "SELECT host_key, name, value FROM cookies"
+                    ):
+                        if _host_matches(chost, host) and name not in result:
+                            # Chromium values may be encrypted; keep as-is.
+                            result[name] = value
+                finally:
+                    conn.close()
+            except (sqlite3.Error, OSError):
+                continue
+            finally:
+                _remove_sqlite_bundle(tmp)
+            if result:
+                break
+    return result
+
+
+def detect_browser_with_cookies(host: str) -> Optional[str]:
+    for browser in BROWSER_NAMES:
+        if read_browser_cookies(browser, host):
+            return browser
+    return None
+
+
+def resolve_access_token(settings: Dict[str, Any], args: Optional[argparse.Namespace] = None) -> Optional[str]:
+    explicit = os.environ.get("DN_ABWAAB_TOKEN")
+    if explicit:
+        return explicit
+    cookies = abwaab_cookie_sources(settings)
+    access, refresh = parse_abwaab_tokens(cookies)
+    if access and not jwt_is_expired(access):
+        return access
+    if refresh:
+        log("abwaab: refreshing access token")
+        token, new_refresh = refresh_abwaab_token(refresh, float(settings.get("timeout") or 30.0))
+        settings["abwaab_refresh_token"] = new_refresh
+        return token
+    return access
+
+
+def abwaab_cookie_sources(settings: Dict[str, Any]) -> Dict[str, str]:
+    cookies: Dict[str, str] = {}
+    cookie_file = settings.get("cookies")
+    if cookie_file:
+        path = expand_path(str(cookie_file))
+        if os.path.isfile(path):
+            cookies.update(read_netscape_cookies(path, "abwaab.com"))
+    browser = settings.get("cookies_from_browser")
+    if not browser:
+        browser = detect_browser_with_cookies("abwaab.com")
+    if browser:
+        for name, value in read_browser_cookies(str(browser), "abwaab.com").items():
+            cookies.setdefault(name, value)
+    return cookies
+
+
+def parse_abwaab_tokens(cookies: Dict[str, str]) -> Tuple[Optional[str], Optional[str]]:
+    access = cookies.get("access-token")
+    refresh = None
+    raw = cookies.get("tokens")
+    if raw:
+        try:
+            obj = json.loads(urllib.parse.unquote(raw))
+            if isinstance(obj, dict):
+                access = obj.get("access_token") or access
+                refresh = obj.get("refresh_token") or refresh
+        except (ValueError, TypeError):
+            pass
+    return access, refresh
+
+
+def jwt_is_expired(token: str, margin: int = 120) -> bool:
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8", "replace"))
+        exp = int(data.get("exp") or 0)
+        return exp > 0 and exp <= int(time.time()) + margin
+    except (IndexError, ValueError, binascii.Error, json.JSONDecodeError, TypeError):
+        return False
+
+
+def refresh_abwaab_token(refresh_token: str, timeout: float) -> Tuple[str, str]:
+    headers = abwaab_request_headers(None)
+    headers["refresh-token"] = refresh_token
+    status, body, _ = http_request(
+        f"{ABWAAB_GATEWAY}/security/refresh-token", headers=headers, timeout=timeout
+    )
+    if status != 200 or not body:
+        raise DrmError(
+            f"abwaab token refresh returned HTTP {status} — log in again on abwaab.com"
+        )
+    try:
+        obj = json.loads(body.decode("utf-8", "replace"))
+    except json.JSONDecodeError as exc:
+        raise DrmError(f"abwaab token refresh returned non-JSON: {exc}") from exc
+    data = obj.get("data") if isinstance(obj, dict) else None
+    data = data if isinstance(data, dict) else {}
+    token = data.get("access_token")
+    if not token:
+        detail = obj.get("message_key") or obj.get("message") if isinstance(obj, dict) else ""
+        raise DrmError(f"abwaab token refresh failed: {detail or status}")
+    return str(token), str(data.get("refresh_token") or refresh_token)
+
+
+def read_netscape_cookies(path: str, host: str) -> Dict[str, str]:
+    result: Dict[str, str] = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                line = raw.rstrip("\r\n")
+                if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+                    continue
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                parts = line.split("\t")
+                if len(parts) < 7:
+                    continue
+                domain, _flag, _cpath, _secure, _expiry, name, value = parts[:7]
+                if _host_matches(domain, host):
+                    result.setdefault(name, value)
+    except OSError:
+        pass
+    return result
+
+
+# ---------------------------------------------------------------------------
+# yt-dlp interaction
+# ---------------------------------------------------------------------------
+
+def yt_common_args(settings: Dict[str, Any], args: argparse.Namespace) -> List[str]:
+    out: List[str] = list(js_runtime_args())
+    for plugin_dir in os.environ.get("DN_YTDLP_PLUGIN_DIRS", "").split(os.pathsep):
+        if plugin_dir and os.path.isdir(plugin_dir):
+            out += ["--plugin-dirs", plugin_dir]
+    cookie_file = settings.get("cookies")
+    if cookie_file:
+        out += ["--cookies", expand_path(str(cookie_file))]
+    browser = settings.get("cookies_from_browser")
+    if browser:
+        out += ["--cookies-from-browser", str(browser)]
+    for header in settings.get("extra_http_headers") or []:
+        out += ["--add-header", str(header)]
+    for extra in args.ytdlp_arg or []:
+        out += shlex.split(extra)
+    return out
+
+
+def probe_info(ytdlp: str, settings: Dict[str, Any], args: argparse.Namespace, url: str) -> Dict[str, Any]:
+    cmd = [ytdlp] + yt_common_args(settings, args) + [
+        "--allow-unplayable-formats",
+        "--skip-download",
+        "--simulate",
+        "--playlist-items", "1",
+        "-J",
+        "--",
+        url,
+    ]
+    debug("probe: " + " ".join(shlex.quote(part) for part in cmd))
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise DrmError(f"yt-dlp probe failed (exit {proc.returncode}): {err[-900:]}")
+    try:
+        info = json.loads(proc.stdout.decode("utf-8", "replace"))
+    except json.JSONDecodeError as exc:
+        raise DrmError(f"yt-dlp returned invalid JSON: {exc}") from exc
+    if not isinstance(info, dict):
+        raise DrmError("yt-dlp returned unexpected JSON")
+    return info
+
+
+def run_ytdlp_download(
+    ytdlp: str,
+    settings: Dict[str, Any],
+    args: argparse.Namespace,
+    url: str,
+    enc_dir: str,
+    tmp_dir: str,
+) -> None:
+    os.makedirs(enc_dir, exist_ok=True)
+    os.makedirs(tmp_dir, exist_ok=True)
+    cmd = [ytdlp] + yt_common_args(settings, args) + [
+        "--allow-unplayable-formats",
+        "-f", settings["format"],
+        "--continue",
+        "--no-overwrites",
+        "--paths", f"temp:{tmp_dir}",
+        "-P", enc_dir,
+        "-o", settings["template"],
+    ]
+    if args.no_playlist:
+        cmd.append("--no-playlist")
+    cmd += ["--", url]
+    debug("download: " + " ".join(shlex.quote(part) for part in cmd))
+    proc = subprocess.run(cmd)
+    if proc.returncode != 0:
+        raise DrmError(f"yt-dlp download failed (exit {proc.returncode})")
+
+
+def collect_media_files(directory: str) -> List[str]:
+    if not os.path.isdir(directory):
+        return []
+    files: List[str] = []
+    for name in sorted(os.listdir(directory)):
+        path = os.path.join(directory, name)
+        if not os.path.isfile(path):
+            continue
+        if name.startswith(".") or name.endswith(SKIP_FILE_SUFFIXES):
+            continue
+        try:
+            if os.path.getsize(path) == 0:
+                continue
+        except OSError:
+            continue
+        files.append(path)
+    return files
+
+
+def split_download_name(path: str) -> Tuple[str, str]:
+    name = os.path.basename(path)
+    if FMT_MARKER in name:
+        left, right = name.rsplit(FMT_MARKER, 1)
+        base = left.rstrip(" ._-") or left
+        ext = right.rsplit(".", 1)[-1] if "." in right else ""
+        return base, ext.lower()
+    base, dot, ext = name.rpartition(".")
+    if dot:
+        return base, ext.lower()
+    return name, ""
+
+
+# ---------------------------------------------------------------------------
+# Widevine license exchange
+# ---------------------------------------------------------------------------
+
+def _venv_python() -> Optional[str]:
+    candidates = []
+    if os.environ.get("DN_DRM_PYTHON"):
+        candidates.append(expand_path(os.environ["DN_DRM_PYTHON"]))
+    candidates.append(expand_path(f"{DRM_VENV_DIR}/bin/python"))
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _reexec_in_venv() -> None:
+    if os.environ.get("DN_DRM_VENV_ACTIVE") == "1":
+        return
+    python_bin = _venv_python()
+    if not python_bin:
+        return
+    if os.path.realpath(python_bin) == os.path.realpath(sys.executable):
+        return
+    env = dict(os.environ)
+    env["DN_DRM_VENV_ACTIVE"] = "1"
+    os.execve(python_bin, [python_bin, os.path.abspath(__file__)] + sys.argv[1:], env)
+
+
+def load_widevine_modules():
+    try:
+        from pywidevine.cdm import Cdm  # type: ignore
+        from pywidevine.device import Device  # type: ignore
+        from pywidevine.pssh import PSSH  # type: ignore
+        return Cdm, Device, PSSH
+    except ImportError:
+        _reexec_in_venv()
+        raise DrmError(
+            "pywidevine is not installed. Run ./install.sh or 'dn update drm'."
+        )
+
+
+def resolve_cdm_path(settings: Dict[str, Any]) -> str:
+    raw = settings.get("cdm")
+    if raw:
+        candidate = expand_path(str(raw))
+        if os.path.isfile(candidate):
+            return candidate
+        if os.path.isdir(candidate):
+            wvds = sorted(
+                os.path.join(candidate, name)
+                for name in os.listdir(candidate)
+                if name.endswith(".wvd") and os.path.isfile(os.path.join(candidate, name))
+            )
+            if len(wvds) == 1:
+                return wvds[0]
+            if not wvds:
+                raise DrmError(f"no .wvd CDM file found in {candidate}")
+            raise DrmError(
+                f"multiple .wvd files in {candidate}; set 'cdm' to one of: "
+                + ", ".join(os.path.basename(p) for p in wvds)
+            )
+        raise DrmError(f"CDM path does not exist: {candidate}")
+    cdm_dir = expand_path(DEFAULT_CDM_DIR)
+    if os.path.isdir(cdm_dir):
+        wvds = sorted(
+            os.path.join(cdm_dir, name)
+            for name in os.listdir(cdm_dir)
+            if name.endswith(".wvd") and os.path.isfile(os.path.join(cdm_dir, name))
+        )
+        if len(wvds) == 1:
+            return wvds[0]
+        if len(wvds) > 1:
+            raise DrmError(
+                f"multiple .wvd files in {cdm_dir}; set 'cdm' in drm.json or use --cdm"
+            )
+    raise DrmError(
+        f"no Widevine CDM device configured. Put a .wvd file in {cdm_dir} "
+        "or set 'cdm' in drm.json / --cdm / DN_DRM_CDM"
+    )
+
+
+def build_license_headers(args: argparse.Namespace, settings: Dict[str, Any], url: str) -> Dict[str, str]:
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Accept": "*/*",
+        "User-Agent": DEFAULT_UA,
+    }
+    custom = settings.get("license_headers") or {}
+    if isinstance(custom, dict):
+        for key, value in custom.items():
+            set_header(headers, str(key), str(value))
+    cookie = settings.get("license_cookies")
+    if not cookie and settings.get("cookies"):
+        cookie_path = expand_path(str(settings["cookies"]))
+        if os.path.isfile(cookie_path):
+            host = urllib.parse.urlparse(url).hostname or ""
+            cookie = netscape_cookie_header(cookie_path, host)
+    if cookie:
+        set_header(headers, "Cookie", str(cookie))
+    return headers
+
+
+def _find_license_value(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if isinstance(value, (str, list)) and re.search(r"licen[cs]e", str(key), re.IGNORECASE):
+                return value
+        for value in obj.values():
+            found = _find_license_value(value)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _find_license_value(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _decode_license_value(value: Any) -> bytes:
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, str):
+        cleaned = re.sub(r"\s+", "", value)
+        try:
+            return base64.b64decode(cleaned + "=" * (-len(cleaned) % 4))
+        except (binascii.Error, ValueError):
+            return value.encode("utf-8", "replace")
+    if isinstance(value, list) and all(isinstance(item, int) for item in value):
+        return bytes(value)
+    raise DrmError("unrecognised license field in JSON response")
+
+
+def normalize_license_payload(body: bytes) -> bytes:
+    if not body:
+        raise DrmError("empty license response")
+    stripped = body.strip()
+    if stripped[:1] in (b"{", b"["):
+        try:
+            obj = json.loads(stripped.decode("utf-8", "replace"))
+        except json.JSONDecodeError:
+            obj = None
+        if obj is not None:
+            found = _find_license_value(obj)
+            if found is not None:
+                return _decode_license_value(found)
+    try:
+        text = stripped.decode("ascii")
+    except UnicodeDecodeError:
+        text = ""
+    if text and re.fullmatch(r"[A-Za-z0-9+/=\s]+", text):
+        try:
+            decoded = b64decode_loose(text)
+            if len(decoded) >= 8:
+                return decoded
+        except (binascii.Error, ValueError):
+            pass
+    return body
+
+
+def fetch_license(challenge: bytes, args: argparse.Namespace, settings: Dict[str, Any]) -> bytes:
+    command = settings.get("license_command")
+    if command:
+        log("requesting license via license_command")
+        debug("license_command: " + str(command))
+        proc = subprocess.run(str(command), shell=True, input=challenge, stdout=subprocess.PIPE)
+        if proc.returncode != 0:
+            raise DrmError(f"license_command exited with status {proc.returncode}")
+        return normalize_license_payload(proc.stdout)
+
+    if settings.get("vdocipher_otp") and settings.get("license_url"):
+        return fetch_vdocipher_license(challenge, settings)
+
+    url = settings.get("license_url")
+    if not url:
+        raise DrmError(
+            "no license URL configured: set --license-url, license_command, "
+            "or a services entry in drm.json"
+        )
+    headers = build_license_headers(args, settings, str(url))
+    log(f"requesting license from {url}")
+    status, body, _ = http_request(
+        str(url),
+        headers=headers,
+        data=challenge,
+        timeout=float(settings.get("timeout") or 30.0),
+        max_bytes=64 * 1024 * 1024,
+    )
+    if status < 200 or status >= 300:
+        raise DrmError(f"license server returned HTTP {status}: {body[:300]!r}")
+    return normalize_license_payload(body)
+
+
+def license_one_pssh(cdm: Any, PSSH: Any, box_bytes: bytes, args: argparse.Namespace, settings: Dict[str, Any]) -> Dict[str, str]:
+    try:
+        pssh = PSSH(box_bytes)
+    except Exception as exc:
+        raise DrmError(f"invalid PSSH box: {exc}") from exc
+    if getattr(pssh, "system_id", None) != PSSH.SystemId.Widevine:
+        raise DrmError("PSSH is not a Widevine PSSH")
+    session = cdm.open()
+    try:
+        challenge = cdm.get_license_challenge(
+            session,
+            pssh,
+            license_type=settings.get("license_type", "STREAMING"),
+        )
+        license_bytes = fetch_license(challenge, args, settings)
+        cdm.parse_license(session, license_bytes)
+        out: Dict[str, str] = {}
+        for key in cdm.get_keys(session, "CONTENT"):
+            kid_hex = str(key.kid).replace("-", "").lower()
+            key_hex = key.key.hex().lower()
+            out[kid_hex] = key_hex
+        if not out:
+            raise DrmError("license response contained no CONTENT keys")
+        return out
+    finally:
+        try:
+            cdm.close(session)
+        except Exception:
+            pass
+
+
+def acquire_keys(
+    args: argparse.Namespace,
+    settings: Dict[str, Any],
+    pssh_boxes: Sequence[bytes],
+    needed_kids: Sequence[str],
+) -> Dict[str, str]:
+    Cdm, Device, PSSH = load_widevine_modules()
+    cdm_path = resolve_cdm_path(settings)
+    log(f"loading CDM: {cdm_path}")
+    try:
+        device = Device.load(cdm_path)
+        cdm = Cdm.from_device(device)
+    except Exception as exc:
+        raise DrmError(f"failed to load CDM {cdm_path}: {exc}") from exc
+
+    candidates = dedupe_bytes(list(pssh_boxes))
+    if not candidates and needed_kids:
+        candidates = [make_pssh_from_kids(needed_kids)]
+
+    keys: Dict[str, str] = {}
+    errors: List[str] = []
+    for index, box in enumerate(candidates):
+        try:
+            keys.update(license_one_pssh(cdm, PSSH, box, args, settings))
+        except Exception as exc:
+            errors.append(f"pssh#{index + 1}: {exc}")
+            log(f"license request {index + 1}/{len(candidates)} failed: {exc}")
+
+    missing = [kid for kid in needed_kids if kid not in keys]
+    if missing:
+        try:
+            keys.update(license_one_pssh(cdm, PSSH, make_pssh_from_kids(missing), args, settings))
+        except Exception as exc:
+            errors.append(f"combined: {exc}")
+
+    if not keys:
+        detail = "; ".join(errors[-3:]) if errors else "no PSSH or KID available"
+        raise DrmError(f"no decryption keys obtained ({detail})")
+
+    if needed_kids:
+        still_missing = [kid for kid in needed_kids if kid not in keys]
+        if still_missing:
+            log("license did not return keys for KID(s): " + ", ".join(still_missing))
+    return keys
+
+
+def write_keys_file(path: str, keys: Dict[str, str]) -> None:
+    target = expand_path(path)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(target, "w", encoding="utf-8") as handle:
+        for kid in sorted(keys):
+            handle.write(f"{kid}:{keys[kid]}\n")
+    try:
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+    log(f"wrote {len(keys)} key(s) to {target}")
+
+
+# ---------------------------------------------------------------------------
+# Decryption and assembly
+# ---------------------------------------------------------------------------
+
+def run_capture(cmd: Sequence[str]) -> Tuple[int, str]:
+    proc = subprocess.run(list(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err = proc.stderr.decode("utf-8", "replace")
+    return proc.returncode, err
+
+
+def validate_decoded(ffmpeg: str, path: str) -> bool:
+    code, err = run_capture([
+        ffmpeg, "-hide_banner", "-v", "error", "-t", "4",
+        "-i", path, "-map", "0", "-f", "null", "-",
+    ])
+    if code != 0:
+        return False
+    lowered = err.lower()
+    for marker in ("error", "invalid data", "failed to decode", "concealing"):
+        if marker in lowered:
+            return False
+    return True
+
+
+def decrypt_with_ffmpeg(ffmpeg: str, src: str, dst: str, key_hex: str) -> Tuple[bool, str]:
+    cmd = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-decryption_key", key_hex,
+        "-i", src,
+        "-map", "0",
+        "-c", "copy",
+        dst,
+    ]
+    code, err = run_capture(cmd)
+    return code == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 0, err
+
+
+def decrypt_with_mp4decrypt(mp4decrypt: str, src: str, dst: str, kid_keys: Sequence[Tuple[str, str]]) -> Tuple[bool, str]:
+    cmd = [mp4decrypt]
+    for kid, key in kid_keys:
+        cmd += ["--key", f"{kid}:{key}"]
+    cmd += [src, dst]
+    code, err = run_capture(cmd)
+    return code == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 0, err
+
+
+def decrypt_file(
+    src: str,
+    info: Dict[str, Any],
+    keys: Dict[str, str],
+    ffmpeg: str,
+    mp4decrypt: Optional[str],
+    dst: str,
+) -> None:
+    families = info.get("kids") or []
+    matched = [(kid, keys[kid]) for kid in families if kid in keys]
+    guessed = False
+    candidates: List[List[Tuple[str, str]]] = []
+
+    if matched:
+        # group per kid, preserve order
+        seen = set()
+        for kid, key in matched:
+            if kid not in seen:
+                seen.add(kid)
+                candidates.append([(kid, key)])
+    else:
+        guessed = True
+        if families:
+            raise DrmError(
+                f"no matching key for {os.path.basename(src)}: file KIDs "
+                f"{', '.join(families)}; license KIDs {', '.join(sorted(keys))}"
+            )
+        for kid, key in keys.items():
+            candidates.append([(kid, key)])
+
+    unique_kids = dedupe_str([kid for kid, _ in matched])
+    if len(unique_kids) > 1:
+        if not mp4decrypt:
+            raise DrmError(
+                f"{os.path.basename(src)} contains {len(unique_kids)} content KIDs; "
+                "install mp4decrypt (Bento4) or use a per-track format"
+            )
+        ok, err = decrypt_with_mp4decrypt(mp4decrypt, src, dst, matched)
+        if not ok:
+            raise DrmError(f"mp4decrypt failed for {os.path.basename(src)}: {err.strip()[-500:]}")
+        return
+
+    errors: List[str] = []
+    for candidate in candidates:
+        _kid, key = candidate[0]
+        if mp4decrypt:
+            ok, err = decrypt_with_mp4decrypt(mp4decrypt, src, dst, candidate)
+        else:
+            ok, err = decrypt_with_ffmpeg(ffmpeg, src, dst, key)
+        if ok:
+            if not guessed or validate_decoded(ffmpeg, dst):
+                return
+            errors.append("decoded output failed validation")
+        else:
+            errors.append(err.strip()[-500:] or "decrypt command failed")
+        if os.path.exists(dst):
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+        if not guessed and len(candidates) == 1:
+            # fall back to the other backend once
+            if mp4decrypt and not any("ffmpeg" in e for e in errors):
+                ok, err = decrypt_with_ffmpeg(ffmpeg, src, dst, key)
+                if ok:
+                    return
+                errors.append(err.strip()[-500:])
+            elif not mp4decrypt:
+                pass
+            break
+    raise DrmError(
+        f"decryption failed for {os.path.basename(src)}: "
+        + ("; ".join(errors[-2:]) or "unknown error")
+    )
+
+
+def unique_output_path(out_dir: str, base: str, ext: str, force: bool) -> str:
+    os.makedirs(out_dir, exist_ok=True)
+    if ext:
+        candidate = os.path.join(out_dir, f"{base}.{ext}")
+    else:
+        candidate = os.path.join(out_dir, base)
+    if force:
+        return candidate
+    counter = 1
+    stem, suffix = os.path.splitext(candidate)
+    while os.path.exists(candidate):
+        candidate = f"{stem} ({counter}){suffix}"
+        counter += 1
+    return candidate
+
+
+def merge_media(ffmpeg: str, inputs: Sequence[str], out_dir: str, base: str, force: bool, prefer_ext: str) -> str:
+    exts = {split_download_name(path)[1] for path in inputs}
+    if prefer_ext:
+        container = prefer_ext
+    elif exts and all(ext in MP4_FAMILY_EXTS for ext in exts):
+        container = "mp4"
+    else:
+        container = "mkv"
+
+    attempts = [container]
+    if container != "mkv":
+        attempts.append("mkv")
+
+    last_error = ""
+    for ext in attempts:
+        target = unique_output_path(out_dir, base, ext, force)
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+        for path in inputs:
+            cmd += ["-i", path]
+        cmd += ["-map", "0"]
+        for index in range(1, len(inputs)):
+            cmd += ["-map", str(index)]
+        cmd += ["-c", "copy"]
+        if ext == "mp4":
+            cmd += ["-movflags", "+faststart"]
+        cmd += [target]
+        code, err = run_capture(cmd)
+        if code == 0 and os.path.isfile(target) and os.path.getsize(target) > 0:
+            return target
+        last_error = err.strip()[-500:]
+        if os.path.exists(target):
+            try:
+                os.remove(target)
+            except OSError:
+                pass
+    raise DrmError(f"merge failed for {base}: {last_error}")
+
+
+def process_media_files(
+    args: argparse.Namespace,
+    settings: Dict[str, Any],
+    files: Sequence[str],
+    out_dir: str,
+    temp_dir: str,
+    url: Optional[str] = None,
+    merge_groups: bool = True,
+) -> List[str]:
+    inspections: List[Tuple[str, Dict[str, Any]]] = [
+        (path, inspect_media_file(path)) for path in files
+    ]
+
+    all_pssh: List[bytes] = []
+    all_kids: List[str] = []
+    for _, info in inspections:
+        all_pssh.extend(info.get("pssh") or [])
+        all_kids.extend(info.get("kids") or [])
+        debug(
+            f"{os.path.basename(info['path'])}: drm={info['drm']} "
+            f"kids={info['kids']} handlers={info['handlers']} schemes={info['schemes']}"
+        )
+
+    explicit_pssh = args.pssh
+    if explicit_pssh:
+        boxes, kids = parse_pssh_argument(str(explicit_pssh))
+        all_pssh.extend(boxes)
+        all_kids.extend(kids)
+
+    static_keys = parse_keys_argument(args.key)
+    explicit_kid = args.kid
+    if explicit_kid:
+        all_kids.append(normalize_kid(str(explicit_kid)))
+    if static_keys:
+        all_kids.extend(static_keys.keys())
+
+    if not all_pssh and not all_kids and url:
+        candidates: List[str] = []
+        info: Optional[Dict[str, Any]] = None
+        if settings.get("manifest_url"):
+            candidates.append(str(settings["manifest_url"]))
+        if looks_like_manifest_url(url):
+            candidates.append(url)
+        if not candidates:
+            try:
+                ytdlp = resolve_ytdlp(settings)
+                info = probe_info(ytdlp, settings, args, url)
+                if has_drm_in_info(info):
+                    candidates += extract_manifest_candidates(info)
+            except DrmError as exc:
+                debug(f"manifest fallback probe failed: {exc}")
+        if candidates:
+            base_headers = (
+                info.get("http_headers")
+                if isinstance(info, dict) and isinstance(info.get("http_headers"), dict)
+                else None
+            )
+            manifest_boxes, manifest_kids, _ = discover_manifest_pssh(
+                candidates, settings, base_headers
+            )
+            all_pssh.extend(manifest_boxes)
+            all_kids.extend(manifest_kids)
+
+    all_pssh = dedupe_bytes(all_pssh)
+    all_kids = dedupe_str(all_kids)
+    need_license = bool(all_pssh or all_kids)
+
+    keys: Dict[str, str] = dict(static_keys)
+    if need_license:
+        missing_kids = [kid for kid in all_kids if kid not in keys]
+        if not keys or missing_kids or (all_pssh and not all_kids):
+            if not all_pssh and all_kids:
+                all_pssh = [make_pssh_from_kids(all_kids)]
+            acquired = acquire_keys(args, settings, all_pssh, all_kids)
+            keys.update(acquired)
+        for kid in sorted(keys):
+            if VERBOSE:
+                log(f"key {kid}:{keys[kid]}")
+        log(f"using {len(keys)} content key(s); KIDs: {', '.join(sorted(keys))}")
+        if settings.get("keys_out"):
+            write_keys_file(str(settings["keys_out"]), keys)
+        if args.keys_only:
+            return []
+
+    if not keys and any(info["drm"] for _, info in inspections):
+        raise DrmError("media is encrypted but no license keys were obtained")
+
+    ffmpeg = resolve_ffmpeg(settings)
+    mp4decrypt = shutil.which("mp4decrypt")
+    os.makedirs(temp_dir, exist_ok=True)
+
+    grouped_items: List[Tuple[str, List[Tuple[str, Dict[str, Any]]]]] = []
+    if merge_groups:
+        groups: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
+        for path, info in inspections:
+            base, _ext = split_download_name(path)
+            groups.setdefault(base, []).append((path, info))
+        grouped_items = list(groups.items())
+    else:
+        for path, info in inspections:
+            base, _ext = split_download_name(path)
+            grouped_items.append((base, [(path, info)]))
+
+    outputs: List[str] = []
+    for group_index, (base, items) in enumerate(grouped_items):
+        decrypted: List[Tuple[str, str]] = []
+        for item_index, (path, info) in enumerate(items):
+            _base, ext = split_download_name(path)
+            if info["drm"]:
+                dst = os.path.join(temp_dir, f"dec-{group_index}-{item_index}.{ext or 'bin'}")
+                if os.path.exists(dst):
+                    os.remove(dst)
+                decrypt_file(path, info, keys, ffmpeg, mp4decrypt, dst)
+                decrypted.append((dst, ext))
+            else:
+                decrypted.append((path, ext))
+
+        if not decrypted:
+            continue
+
+        if len(decrypted) == 1:
+            source, ext = decrypted[0]
+            target = unique_output_path(out_dir, base, ext, args.force)
+            if source != target:
+                shutil.copyfile(source, target)
+            outputs.append(target)
+        else:
+            prefer_ext = "mp4" if all(ext in MP4_FAMILY_EXTS for _, ext in decrypted) else ""
+            target = merge_media(
+                ffmpeg,
+                [path for path, _ext in decrypted],
+                out_dir,
+                base,
+                args.force,
+                prefer_ext,
+            )
+            outputs.append(target)
+
+    return outputs
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def write_list_out(path: Optional[str], outputs: Sequence[str]) -> None:
+    if not path:
+        return
+    target = expand_path(path)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(target, "a", encoding="utf-8") as handle:
+        for output in outputs:
+            handle.write(output + "\n")
+
+
+def cmd_inspect(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    for url in args.targets:
+        settings = make_settings(args, cfg, url)
+        ytdlp = resolve_ytdlp(settings)
+        abwaab_src = None
+        if is_abwaab_url(url):
+            abwaab_src = prepare_abwaab(settings, url)
+            print(f"URL: {url}")
+            print(f"Site: abwaab (program {abwaab_src['program']}, lesson {abwaab_src['lesson']})")
+            print(f"Title: {abwaab_src['title']}")
+            print(f"VdoCipher video: {abwaab_src['video_id']}")
+            print(f"Manifest: {abwaab_src['manifest_url']}")
+            print(f"License: {abwaab_src['license_url']}")
+            probe_url = abwaab_src["manifest_url"]
+            try:
+                info = probe_info(ytdlp, settings, args, probe_url)
+            except DrmError as exc:
+                print(f"yt-dlp probe of VdoCipher manifest failed: {exc}")
+                info = {
+                    "title": abwaab_src["title"],
+                    "id": abwaab_src["video_id"],
+                    "formats": [],
+                    "_has_drm": True,
+                }
+        else:
+            info = probe_info(ytdlp, settings, args, url)
+            print(f"URL: {url}")
+        if info.get("_type") == "playlist":
+            entries = [entry for entry in (info.get("entries") or []) if isinstance(entry, dict)]
+            print(
+                f"Playlist: {info.get('title') or '(untitled)'} "
+                f"(inspected {len(entries)} entry/entries)"
+            )
+            items = entries or [info]
+        else:
+            items = [info]
+
+        playlist_drm = has_drm_in_info(info)
+        has_drm = False
+        info_headers = info.get("http_headers") if isinstance(info.get("http_headers"), dict) else None
+
+        for item in items:
+            title = item.get("title") or "(untitled)"
+            video_id = item.get("id") or ""
+            formats = [f for f in (item.get("formats") or []) if isinstance(f, dict)]
+            has_drm = bool(item.get("_has_drm")) or any(bool(f.get("has_drm")) for f in formats)
+            print(f"Title: {title}" + (f" [{video_id}]" if video_id else ""))
+            print(f"DRM: {'yes' if has_drm else 'no'}")
+            if not formats:
+                print("(no formats returned)")
+                continue
+            print(f"{'ID':<12} {'EXT':<6} {'RES':<12} {'DRM':<5} {'PROTO':<18} NOTE")
+            shown = 0
+            for fmt in formats:
+                fmt_drm = fmt.get("has_drm")
+                if has_drm and not fmt_drm and not args.verbose:
+                    continue
+                width, height = fmt.get("width"), fmt.get("height")
+                res = f"{width}x{height}" if width and height else (f"{height}p" if height else "-")
+                drm_label = "yes" if fmt_drm is True else ("maybe" if fmt_drm == "maybe" else "no")
+                print(
+                    f"{str(fmt.get('format_id') or '-'):<12} "
+                    f"{str(fmt.get('ext') or '-'):<6} "
+                    f"{res:<12} {drm_label:<5} "
+                    f"{str(fmt.get('protocol') or '-'):<18} "
+                    f"{str(fmt.get('format_note') or '')}"
+                )
+                shown += 1
+                if shown >= 40 and has_drm and not args.verbose:
+                    print("... (use --verbose to list every format)")
+                    break
+            if has_drm and shown == 0:
+                print("(all DRM formats hidden; use --verbose)")
+
+        candidates: List[str] = []
+        if settings.get("manifest_url"):
+            candidates.append(str(settings["manifest_url"]))
+        if looks_like_manifest_url(url):
+            candidates.append(url)
+        if playlist_drm or has_drm or settings.get("manifest_url") or args.pssh or args.kid:
+            candidates += extract_manifest_candidates(info)
+        base_headers = info_headers
+        boxes, kids, tried = discover_manifest_pssh(candidates, settings, base_headers)
+        if args.pssh:
+            pssh_boxes, pssh_kids = parse_pssh_argument(str(args.pssh))
+            boxes.extend(pssh_boxes)
+            kids.extend(pssh_kids)
+        if args.kid:
+            kids.append(normalize_kid(str(args.kid)))
+        boxes = dedupe_bytes(boxes)
+        kids = dedupe_str(kids)
+        if boxes:
+            print(f"PSSH: found {len(boxes)} Widevine box(es)" + (f" (manifest: {tried[-1]})" if tried else ""))
+            for idx, box in enumerate(boxes):
+                parsed = parse_pssh_payload(box[8:])
+                box_kids = (parsed.get("kids") if parsed else None) or []
+                line = f"  pssh[{idx + 1}]: {len(box)} bytes"
+                if box_kids:
+                    line += f", KIDs: {', '.join(box_kids)}"
+                if VERBOSE:
+                    line += f", b64: {base64.b64encode(box).decode('ascii')}"
+                print(line)
+        else:
+            print("PSSH: not found in manifest (will be extracted from download)")
+        if kids:
+            print(f"KIDs: {', '.join(kids)}")
+        cdm_raw = settings.get("cdm")
+        print(f"CDM: {expand_path(str(cdm_raw)) if cdm_raw else DEFAULT_CDM_DIR + '/*.wvd'}")
+        print(f"License: {'configured' if (settings.get('license_url') or settings.get('license_command')) else 'not configured'}")
+    return 0
+
+
+def cmd_decrypt_only(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    files = [expand_path(path) for path in args.targets]
+    missing = [path for path in files if not os.path.isfile(path)]
+    if missing:
+        raise DrmError("file(s) not found: " + ", ".join(missing))
+    first_url = None
+    settings = make_settings(args, cfg, first_url)
+    if settings.get("output_dir") == expand_path(DEFAULT_OUTPUT_DIR) and not args.output_dir and not cfg.get("output_dir"):
+        settings["output_dir"] = os.path.dirname(os.path.abspath(files[0]))
+    work_dir = tempfile.mkdtemp(prefix="dn-drm-dec-")
+    try:
+        outputs = process_media_files(
+            args,
+            settings,
+            files,
+            settings["output_dir"],
+            work_dir,
+            url=None,
+            merge_groups=False,
+        )
+    finally:
+        if not args.keep_encrypted:
+            shutil.rmtree(work_dir, ignore_errors=True)
+    for path in outputs:
+        log(f"saved: {path}")
+    write_list_out(args.list_out, outputs)
+    return 0
+
+
+def compute_work_dir(args: argparse.Namespace, settings: Dict[str, Any], out_dir: str, url: str) -> str:
+    if settings.get("work_dir"):
+        work_dir = expand_path(str(settings["work_dir"]))
+    else:
+        job_id = settings.get("job_id") or hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+        work_dir = os.path.join(out_dir, f".dn-drm-{job_id}")
+    os.makedirs(work_dir, exist_ok=True)
+    return work_dir
+
+
+def cmd_download(args: argparse.Namespace, cfg: Dict[str, Any], url: str) -> int:
+    settings = make_settings(args, cfg, url)
+    out_dir = settings["output_dir"]
+    os.makedirs(out_dir, exist_ok=True)
+    work_dir = compute_work_dir(args, settings, out_dir, url)
+    enc_dir = os.path.join(work_dir, "enc")
+    tmp_dir = os.path.join(work_dir, "tmp")
+    ytdlp = resolve_ytdlp(settings)
+
+    download_url = url
+    if is_abwaab_url(url):
+        log("abwaab URL detected — resolving lesson, VdoCipher manifest and license")
+        download_url = prepare_abwaab(settings, url)["manifest_url"]
+
+    run_ytdlp_download(ytdlp, settings, args, download_url, enc_dir, tmp_dir)
+    files = collect_media_files(enc_dir)
+    if not files:
+        raise DrmError("yt-dlp finished but no media files were found")
+
+    log(f"downloaded {len(files)} file(s) into {enc_dir}")
+    decrypt_temp = os.path.join(work_dir, "dec")
+    os.makedirs(decrypt_temp, exist_ok=True)
+    outputs = process_media_files(
+        args,
+        settings,
+        files,
+        out_dir,
+        decrypt_temp,
+        url=url,
+        merge_groups=True,
+    )
+
+    for path in outputs:
+        log(f"saved: {path}")
+    write_list_out(args.list_out, outputs)
+
+    keep = args.keep_encrypted or bool(settings.get("keep_encrypted"))
+    if not keep:
+        shutil.rmtree(enc_dir, ignore_errors=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        shutil.rmtree(decrypt_temp, ignore_errors=True)
+        try:
+            os.rmdir(work_dir)
+        except OSError:
+            pass
+    return 0
+
+
+def cmd_login(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    """Log in to abwaab via Playwright, wait for the access-token cookie, save cookies."""
+    try:
+        from playwright.sync_api import sync_playwright  # type: ignore
+    except ImportError as exc:
+        raise DrmError(
+            "Playwright is not installed. Install it with:\n"
+            "  pip install playwright && python -m playwright install chromium\n"
+            "Or skip --login and log in with Firefox, then pass "
+            "--cookies-from-browser firefox (auto-detected)."
+        ) from exc
+    email = args.login_email or os.environ.get("DN_ABWAAB_EMAIL")
+    password = args.login_password or os.environ.get("DN_ABWAAB_PASSWORD")
+    if not email or not password:
+        raise DrmError("--login needs --login-email and --login-password (or DN_ABWAAB_EMAIL/DN_ABWAAB_PASSWORD)")
+    out_path = expand_path(args.save_cookies or "~/.config/aria2/abwaab-cookies.txt")
+    login_url = os.environ.get("DN_ABWAAB_LOGIN_URL", "https://abwaab.com/ar-IQ/login")
+    timeout_ms = int(float(args.timeout or 180.0) * 1000)
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=False)
+        context = browser.new_context()
+        page = context.new_page()
+        page.goto(login_url, wait_until="domcontentloaded", timeout=60000)
+        for selector in (
+            'input[type="email"]', 'input[name="email"]', 'input[name*="email" i]',
+            'input[type="text"]',
+        ):
+            loc = page.locator(selector)
+            if loc.count():
+                loc.first.fill(email)
+                break
+        for selector in ('input[type="password"]', 'input[name="password"]'):
+            loc = page.locator(selector)
+            if loc.count():
+                loc.first.fill(password)
+                break
+        for selector in ('button[type="submit"]', 'button:has-text("تسجيل")', 'button:has-text("Login")'):
+            loc = page.locator(selector)
+            if loc.count():
+                loc.first.click()
+                break
+        log("waiting for login (solve Turnstile in the browser if shown)...")
+        deadline_ms = timeout_ms
+        access_token = None
+        while deadline_ms > 0:
+            page.wait_for_timeout(1000)
+            deadline_ms -= 1000
+            for cookie in context.cookies("https://abwaab.com"):
+                if cookie.get("name") == "access-token" and cookie.get("value"):
+                    access_token = cookie["value"]
+                    break
+            if access_token:
+                break
+        if not access_token:
+            raise DrmError("login did not produce an access-token cookie before timeout")
+        cookies = context.cookies("https://abwaab.com")
+        browser.close()
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as handle:
+        handle.write("# Netscape HTTP Cookie File\n")
+        for cookie in cookies:
+            domain = cookie.get("domain") or ".abwaab.com"
+            flag = "TRUE" if str(domain).startswith(".") else "FALSE"
+            secure = "TRUE" if cookie.get("secure") else "FALSE"
+            try:
+                expiry = max(0, int(cookie.get("expires") or 0))
+            except (TypeError, ValueError):
+                expiry = 0
+            handle.write(
+                f"{domain}\t{flag}\t/\t{secure}\t{expiry}\t{cookie['name']}\t{cookie['value']}\n"
+            )
+    try:
+        os.chmod(out_path, 0o600)
+    except OSError:
+        pass
+    log(f"saved cookies to {out_path}")
+    print(f"Cookies saved: {out_path}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=TOOL_NAME,
+        description=(
+            "Widevine DRM downloader sidecar for dn-cli: yt-dlp download, "
+            "pywidevine license, ffmpeg/mp4decrypt decryption, remux."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  dn-drm https://site.example/watch/123 --license-url https://site.example/widevine\n"
+            "  dn-drm --inspect https://site.example/watch/123\n"
+            "  dn-drm --decrypt-only enc_video.mp4 enc_audio.m4a\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("targets", nargs="*", metavar="URL|FILE")
+    parser.add_argument("-c", "--config", help=f"JSON config (default {DEFAULT_CONFIG_PATH})")
+    parser.add_argument("-o", "--output-dir", help=f"final output directory (default {DEFAULT_OUTPUT_DIR})")
+    parser.add_argument("-f", "--format", help=f"yt-dlp format selector (default {DEFAULT_FORMAT})")
+    parser.add_argument("-t", "--template", help="yt-dlp template for intermediate files")
+    parser.add_argument("-w", "--work-dir", help="persistent work dir for encrypted files")
+    parser.add_argument("--yt-dlp", help="yt-dlp binary path")
+    parser.add_argument("--ffmpeg", help="ffmpeg binary path")
+    parser.add_argument("--cookies", help="Netscape cookies file (yt-dlp + license request)")
+    parser.add_argument("--cookies-from-browser", help="browser name for yt-dlp cookies")
+    parser.add_argument("--login", action="store_true", help="log in to abwaab via Playwright and save cookies")
+    parser.add_argument("--login-email", help="abwaab account email (for --login)")
+    parser.add_argument("--login-password", help="abwaab account password (for --login)")
+    parser.add_argument("--save-cookies", help="cookie file path for --login")
+    parser.add_argument("--ytdlp-arg", action="append", default=[], metavar="ARG", help="extra yt-dlp argument (repeatable)")
+    parser.add_argument("--no-playlist", action="store_true", help="pass --no-playlist to yt-dlp")
+    parser.add_argument("--cdm", help="Widevine .wvd device file or directory")
+    parser.add_argument("--license-url", help="Widevine license server URL")
+    parser.add_argument("--license-command", help="shell command: challenge on stdin, license on stdout")
+    parser.add_argument("--license-headers", help="extra license headers: JSON or @file")
+    parser.add_argument("--license-cookies", help="Cookie header value for license request")
+    parser.add_argument("--license-type", help="STREAMING, OFFLINE, or AUTOMATIC")
+    parser.add_argument("--pssh", help="override PSSH: base64/box or @file")
+    parser.add_argument("--kid", help="override KID (32 hex chars) when no PSSH is present")
+    parser.add_argument("--manifest-url", help="override manifest URL for PSSH discovery")
+    parser.add_argument("--key", action="append", default=[], metavar="KID:KEY", help="static content key (repeatable, skips or supplements license)")
+    parser.add_argument("--keys-out", help="write found keys as KID:KEY lines to file")
+    parser.add_argument("--keys-only", action="store_true", help="stop after obtaining keys")
+    parser.add_argument("--decrypt-only", action="store_true", help="treat positional args as encrypted files")
+    parser.add_argument("--keep-encrypted", action="store_true", help="keep encrypted downloads in work dir")
+    parser.add_argument("--force", action="store_true", help="overwrite existing output files")
+    parser.add_argument("--inspect", action="store_true", help="probe URL and show formats/DRM/PSSH")
+    parser.add_argument("--list-out", help="append final output paths to this file")
+    parser.add_argument("--job-id", help="override work dir hash/job id")
+    parser.add_argument("--timeout", type=float, default=None, help="HTTP timeout in seconds (default 30)")
+    parser.add_argument("-q", "--quiet", action="store_true", help="suppress progress output")
+    parser.add_argument("-v", "--verbose", action="store_true", help="verbose debug output")
+    parser.add_argument("-V", "--version", action="version", version=f"{TOOL_NAME} {VERSION}")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    global QUIET, VERBOSE
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    QUIET = bool(args.quiet)
+    VERBOSE = bool(args.verbose)
+    try:
+        cfg, _cfg_path = load_config(args.config)
+        if args.login:
+            return cmd_login(args, cfg)
+        if not args.targets:
+            parser.error("at least one URL/FILE is required")
+        if args.inspect:
+            return cmd_inspect(args, cfg)
+        if args.decrypt_only:
+            return cmd_decrypt_only(args, cfg)
+        if len(args.targets) > 1:
+            rc = 0
+            for url in args.targets:
+                try:
+                    result = cmd_download(args, cfg, url)
+                except DrmError as exc:
+                    print(f"dn-drm: error: {exc}", file=sys.stderr)
+                    result = 1
+                if result:
+                    rc = result
+            return rc
+        return cmd_download(args, cfg, args.targets[0])
+    except DrmError as exc:
+        print(f"dn-drm: error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("dn-drm: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

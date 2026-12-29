@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""dn-sr - search and grab paid/cracked Udemy courses from public sources.
+
+Source fallback chains (all automatic, per-source mirrors):
+  1. TPB           (apibay.org JSON API, cat=video then all-cats)
+  2. SolidTorrents  (.to then .net JSON API)
+  3. 1337x         (HTML scrape, 5 mirrors, relative+absolute links)
+
+Reliability: 3x retry w/ backoff, unverified-SSL retry for mirrors,
+magnet hash validation, 6 public trackers injected, UTF-8 hardening,
+safe handoff dn -> aria2c -> printable magnet (never a dead end).
+
+Usage:
+    dn-sr "The Complete Python Bootcamp"
+    dn-sr "https://www.udemy.com/course/the-web-developer-bootcamp/"
+    dn-sr "python bootcamp" --auto         # best match, no prompt
+    dn-sr "python bootcamp" --list-only    # just show the table
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+TOOL_NAME = "dn-sr"
+VERSION = "1.0.0"
+HTTP_TIMEOUT = 20
+SLEEP_BASE = 1.2
+RETRY_HTTP = {408, 425, 429, 500, 502, 503, 504}
+DEBUG = False
+
+BASE_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+RE_BTIH_HEX = re.compile(r"^[0-9a-fA-F]{40}$")
+RE_BTIH_B32 = re.compile(r"^[A-Za-z2-7]{32}$")
+
+TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+)
+
+STOPWORDS = {"udemy", "course", "tutorial", "the", "a", "an"}
+
+
+class SourceError(Exception):
+    pass
+
+
+def log(msg: str) -> None:
+    print(f"[{TOOL_NAME}] {msg}", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# HTTP core (retries, SSL fallback, clear errors)
+# --------------------------------------------------------------------------
+
+def _ssl_context(verify: bool) -> ssl.SSLContext:
+    if verify:
+        return ssl.create_default_context()
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def http_get(url: str, timeout: int = HTTP_TIMEOUT, retries: int = 3) -> bytes:
+    verify = True
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=BASE_HEADERS)
+            if url.lower().startswith("https"):
+                with urllib.request.urlopen(
+                        req, timeout=timeout, context=_ssl_context(verify)) as resp:
+                    return resp.read()
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in RETRY_HTTP and attempt < retries:
+                last_exc = exc
+                time.sleep(SLEEP_BASE * attempt)
+                continue
+            raise SourceError(f"HTTP {exc.code} for {url[:80]}") from exc
+        except ssl.SSLError as exc:
+            last_exc = exc
+            if verify:
+                verify = False  # bad/self-signed cert on a mirror: retry once loose
+                log(f"bad SSL cert on {url[:60]} — retrying unverified")
+                continue
+            if attempt < retries:
+                time.sleep(SLEEP_BASE * attempt)
+                continue
+            raise SourceError(f"SSL error: {exc}") from exc
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, ssl.SSLError) and verify:
+                verify = False
+                last_exc = exc
+                log(f"bad SSL cert on {url[:60]} — retrying unverified")
+                continue
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(SLEEP_BASE * attempt)
+                continue
+            raise SourceError(f"network error: {reason}") from exc
+        except (socket.timeout, OSError) as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(SLEEP_BASE * attempt)
+                continue
+            raise SourceError(f"network error: {exc}") from exc
+    raise SourceError(f"retries exhausted: {last_exc}")
+
+
+def http_json(url: str) -> Any:
+    raw = http_get(url)
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except json.JSONDecodeError as exc:
+        raise SourceError(f"invalid JSON from {url[:60]}: {exc}") from exc
+
+
+# --------------------------------------------------------------------------
+# Data helpers
+# --------------------------------------------------------------------------
+
+def safe_to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(str(value).strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_size(text: str) -> int:
+    m = re.search(r"([\d.,]+)\s*(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)", str(text), re.I)
+    if not m:
+        return 0
+    try:
+        num = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return 0
+    unit = m.group(2).upper().replace("I", "")  # KIB -> KB
+    mult = {"B": 1, "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4}
+    return int(num * mult.get(unit, 1))
+
+
+def fmt_size(n: int) -> str:
+    if not n:
+        return "?"
+    gb = n / 1e9
+    if gb >= 1:
+        return f"{gb:.1f}GB"
+    return f"{n / 1e6:.0f}MB"
+
+
+def make_magnet(info_hash: str, name: str) -> Optional[str]:
+    """Build a magnet only for valid v1 (40 hex) / v2 (32 base32) hashes."""
+    h = (info_hash or "").strip()
+    if not (RE_BTIH_HEX.match(h) or RE_BTIH_B32.match(h)):
+        return None
+    dn_name = (name or "").strip()[:200]
+    magnet = f"magnet:?xt=urn:btih:{h}&dn={urllib.parse.quote(dn_name)}"
+    if "&tr=" not in magnet:
+        magnet += "".join(f"&tr={t}" for t in TRACKERS)
+    return magnet
+
+
+# --------------------------------------------------------------------------
+# Source 1: TPB (apibay.org)
+# --------------------------------------------------------------------------
+
+def _tpb_parse(data: Any) -> List[Dict[str, Any]]:
+    # apibay returns a plain dict (NOT a list) when zero results:
+    # {"id":"0","name":"No results returned ..."}
+    if isinstance(data, dict):
+        return [] if safe_to_int(data.get("id"), -1) == 0 else []
+    if not isinstance(data, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if safe_to_int(item.get("id")) <= 0:
+            continue
+        name = str(item.get("name") or "").strip()
+        magnet = make_magnet(str(item.get("info_hash") or ""), name)
+        if not name or not magnet:
+            continue
+        out.append({
+            "name": name,
+            "magnet": magnet,
+            "seeders": max(0, safe_to_int(item.get("seeders"))),
+            "size": max(0, safe_to_int(item.get("size"))),
+            "source": "TPB",
+        })
+    return out
+
+
+def tpb_search(phrase: str) -> List[Dict[str, Any]]:
+    q = urllib.parse.quote(phrase)
+    last: Optional[SourceError] = None
+    for url in (f"https://apibay.org/q.php?q={q}&cat=200",
+                f"https://apibay.org/q.php?q={q}"):
+        try:
+            items = _tpb_parse(http_json(url))
+        except SourceError as exc:
+            last = exc
+            continue
+        if items:
+            return items
+    raise SourceError(f"TPB unreachable: {last}")
+
+
+# --------------------------------------------------------------------------
+# Source 2: SolidTorrents (.to -> .net)
+# --------------------------------------------------------------------------
+
+SOLID_MIRRORS = ("https://solidtorrents.to", "https://solidtorrents.net")
+
+
+def _solid_items(data: Any) -> Optional[List[Any]]:
+    """Fish the results list out of the API JSON whatever wrapper it uses."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("results", "torrents", "data"):
+            if isinstance(data.get(key), list):
+                return data[key]
+    return None
+
+
+def solid_search(phrase: str) -> List[Dict[str, Any]]:
+    q = urllib.parse.quote(phrase)
+    last: Optional[SourceError] = None
+    for base in SOLID_MIRRORS:
+        try:
+            data = http_json(f"{base}/api/v1/search?q={q}")
+        except SourceError as exc:
+            last = exc
+            continue
+        results = _solid_items(data)
+        if results is None:
+            continue
+        out: List[Dict[str, Any]] = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("title") or item.get("name") or "").strip()
+            raw_hash = str(item.get("infohash") or item.get("info_hash")
+                           or item.get("hash") or "")
+            magnet = make_magnet(raw_hash, name)
+            if not name or not magnet:
+                continue
+            size_val = item.get("size")
+            size = (safe_to_int(size_val) if isinstance(size_val, (int, float))
+                    else parse_size(str(size_val)))
+            out.append({
+                "name": name,
+                "magnet": magnet,
+                "seeders": max(0, safe_to_int(item.get("seeders") or item.get("seeds"))),
+                "size": size,
+                "source": "Solid",
+            })
+        if out:
+            return out
+    raise SourceError(f"SolidTorrents unreachable: {last}")
+
+
+# --------------------------------------------------------------------------
+# Source 3: 1337x (HTML, 5 mirrors)
+# --------------------------------------------------------------------------
+
+X1337_MIRRORS = ("https://www.1337x.to", "https://1337x.to", "https://www.1337x.st",
+                 "https://www.1337x.gd", "https://x1337x.se")
+
+
+def _x1337_links(html: str) -> List[Tuple[str, str, str]]:
+    """Both relative (/torrent/id/slug/) and absolute links (old bug fixed)."""
+    out: List[Tuple[str, str, str]] = []
+    seen = set()
+    for m in re.finditer(
+            r'href="((?:https?://[^"]+?)?/torrent/(\d+)/([a-zA-Z0-9_.-]+?)/?)"', html):
+        href, tid, slug = m.group(1), m.group(2), m.group(3)
+        if tid in seen:
+            continue
+        seen.add(tid)
+        out.append((href, tid, slug))
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _x1337_seeds(page: str) -> int:
+    for pat in (r'class="seeds"[^>]*>\s*([\d,]+)',
+                r'>\s*Seeders?\s*[\s:]*([\d,]+)',
+                r'seeders?["\s:]{0,4}([\d,]{1,12})'):
+        m = re.search(pat, page, re.I)
+        if m:
+            return max(0, safe_to_int(m.group(1).replace(",", "")))
+    return 0
+
+
+def _x1337_size(page: str) -> int:
+    m = re.search(r'Total size[^<]*<[^>]+>\s*([\d.,]+\s*[KMGT]i?B)', page, re.I)
+    return parse_size(m.group(1)) if m else 0
+
+
+def x1337_search(phrase: str) -> List[Dict[str, Any]]:
+    q = urllib.parse.quote(phrase)
+    for base in X1337_MIRRORS:
+        try:
+            html = http_get(f"{base}/search/{q}/1/", timeout=15).decode("utf-8", "replace")
+        except SourceError:
+            continue
+        if "cf-chl" in html or "Just a moment" in html:
+            log(f"1337x {base}: Cloudflare challenge — trying next mirror")
+            continue
+        items: List[Dict[str, Any]] = []
+        for href, _tid, slug in _x1337_links(html):
+            detail_url = urllib.parse.urljoin(base + "/", href)
+            try:
+                page = http_get(detail_url, timeout=15).decode("utf-8", "replace")
+            except SourceError:
+                continue  # one broken detail page must not kill the rest
+            mh = re.search(r'magnet:\?xt=urn:btih:([0-9a-zA-Z]{32,40})', page)
+            if not mh:
+                continue
+            title = slug.replace("-", " ").strip()
+            magnet = make_magnet(mh.group(1), title)
+            if not magnet:
+                continue
+            items.append({
+                "name": title,
+                "magnet": magnet,
+                "seeders": _x1337_seeds(page),
+                "size": _x1337_size(page),
+                "source": "1337x",
+            })
+        if items:
+            return items
+    raise SourceError("all 1337x mirrors unreachable")
+
+
+SOURCES: List[Tuple[str, Callable[[str], List[Dict[str, Any]]]]] = [
+    ("tpb", tpb_search),
+    ("solid", solid_search),
+    ("1337x", x1337_search),
+]
+
+
+# --------------------------------------------------------------------------
+# Search orchestration
+# --------------------------------------------------------------------------
+
+def search_terms(raw: str) -> List[str]:
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+    if "udemy.com" in raw:
+        m = re.search(r"udemy\.com/(?:draft/)?course/([^/?#]+)", raw)
+        if not m:
+            return []
+        words = m.group(1).replace("-", " ").split()
+        while words and words[0].lower() in STOPWORDS:
+            words.pop(0)
+        while words and words[-1].lower() in STOPWORDS:
+            words.pop()
+        if not words:
+            return []
+        phrases = [" ".join(words)]
+        if len(words) > 4:
+            phrases.append(" ".join(words[:3]))
+        phrases.append(" ".join(words) + " udemy")
+    else:
+        phrases = [raw]
+    seen, out = set(), []
+    for p in phrases:
+        if len(p) >= 3 and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def score_item(item: Dict[str, Any], phrase: str) -> None:
+    name = item["name"].lower()
+    score = 3 if "udemy" in name else 0
+    for word in phrase.lower().split():
+        if word in name:
+            score += 1
+    item["_score"] = score + min(item.get("seeders", 0), 10) / 20.0
+
+
+def fetch_results(phrase: str, only: Optional[str] = None
+                 ) -> Tuple[List[Dict[str, Any]], List[str]]:
+    items: List[Dict[str, Any]] = []
+    failed: List[str] = []
+    for name, func in SOURCES:
+        if only and name != only:
+            continue
+        try:
+            results = func(phrase)
+        except Exception as exc:
+            failed.append(name)
+            if DEBUG:
+                traceback.print_exc()
+            else:
+                log(f"source '{name}' failed: {exc}")
+            continue
+        if results:
+            log(f"source '{name}': {len(results)} hit(s)")
+        for it in results:
+            try:
+                h = it["magnet"].split("btih:")[1].split("&")[0].lower()
+            except (AttributeError, IndexError):
+                continue
+            it["_hash"] = h
+            score_item(it, phrase)
+            items.append(it)
+    return items, failed
+
+
+# --------------------------------------------------------------------------
+# UI + handoff
+# --------------------------------------------------------------------------
+
+def render(items: List[Dict[str, Any]]) -> None:
+    print()
+    print("   #   SEED   SIZE        NAME                                       SRC")
+    print("-" * 104)
+    for i, it in enumerate(items, 1):
+        print(f"  {i:>3}   {it.get('seeders', 0):>4}   "
+              f"{fmt_size(it.get('size', 0)):<10}  "
+              f"{it['name'][:60]:<60} {it.get('source', '?')}")
+    print()
+
+
+def choose(items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    shown = items[:25]
+    render(shown)
+    for _attempt in range(3):
+        try:
+            raw = input("enter # to download, 'a' = best, Enter/q = quit: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if raw in ("", "q", "quit"):
+            return None
+        if raw == "a":
+            return shown[0] if shown else None
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(shown):
+                return shown[idx - 1]
+        print(f"invalid choice: {raw!r} — try again")
+    print("too many invalid attempts — quitting.")
+    return None
+
+
+def find_dn() -> Optional[str]:
+    exe = shutil.which("dn")
+    if exe:
+        return exe
+    for cand in ("/usr/local/bin/dn", os.path.expanduser("~/bin/dn"),
+                 os.path.expanduser("~/.local/bin/dn")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def hand_to_dn(magnet: str) -> int:
+    dn = find_dn()
+    if dn:
+        try:
+            log("starting download via dn (session + file selection)...")
+            return subprocess.call([dn, magnet])
+        except OSError as exc:
+            log(f"dn failed to launch ({exc}) — falling back")
+    aria2c = shutil.which("aria2c")
+    if aria2c:
+        try:
+            log("using aria2c directly...")
+            return subprocess.call([aria2c, "--seed-time=0", "--enable-dht=true",
+                                    "--enable-dht6=true", "--bt-enable-lpd=true",
+                                    "--", magnet])
+        except OSError as exc:
+            log(f"aria2c failed to launch ({exc})")
+    # last resort: never a dead end
+    print("no downloader found (dn/aria2c). Copy this magnet manually:")
+    print(magnet)
+    return 1
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=TOOL_NAME,
+        description="Find and download cracked/paid Udemy courses from public sources.")
+    parser.add_argument("query", nargs="+", help="course name or udemy.com/course/... URL (spaces allowed without quotes)")
+    parser.add_argument("--auto", action="store_true",
+                       help="download the best match without prompting")
+    parser.add_argument("--source", choices=["tpb", "solid", "1337x"],
+                        help="force a single source (default: all with fallback)")
+    parser.add_argument("--list-only", action="store_true",
+                       help="only show matches, no download")
+    parser.add_argument("--debug", action="store_true",
+                       help="print full tracebacks on source failures")
+    parser.add_argument("--version", action="version", version=f"{TOOL_NAME} {VERSION}")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    global DEBUG
+    args = build_parser().parse_args(argv)
+    DEBUG = bool(args.debug)
+
+    # UTF-8 hardening for any terminal
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+    query = " ".join(args.query).strip()
+    if len(query) < 3:
+        print("query too short.")
+        return 2
+    phrases = search_terms(query)
+    if not phrases:
+        print(f"could not build a search phrase from: {query[:80]}")
+        return 2
+
+    log(f"searching for: {phrases[0]}")
+    all_items: List[Dict[str, Any]] = []
+    seen_hashes = set()
+    sources_failed: set = set()
+    for phrase in phrases:
+        items, failed = fetch_results(phrase, args.source)
+        sources_failed.update(failed)
+        for it in items:
+            if it["_hash"] not in seen_hashes:
+                seen_hashes.add(it["_hash"])
+                all_items.append(it)
+
+    good = [it for it in all_items if it.get("_score", 0) >= 1]
+    if not good and all_items:
+        log("no keyword-scored hits; showing raw matches")
+        good = all_items
+    if not good:
+        active = 3 if not args.source else 1
+        if sources_failed and len(sources_failed) >= active:
+            print("all search sources unreachable. Check internet, or set DNS "
+                  "to 1.1.1.1 / use a VPN if these sites are blocked in your country.")
+            return 3
+        print("sources responded but nothing matched. "
+              "Try fewer / different keywords.")
+        return 1
+    if sources_failed:
+        log(f"note: some sources failed: {sorted(sources_failed)}")
+
+    good.sort(key=lambda it: (it.get("_score", 0), it.get("seeders", 0)),
+              reverse=True)
+
+    if args.list_only:
+        render(good)
+        return 0
+    chosen = good[0] if args.auto else choose(good)
+    if not chosen:
+        return 0
+    print(f"\nselected: {chosen['name']}")
+    print(f"magnet: {chosen['magnet']}\n")
+    return hand_to_dn(chosen["magnet"])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\ninterrupted.")
+        sys.exit(130)
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        sys.exit(0)

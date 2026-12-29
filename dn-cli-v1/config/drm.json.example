@@ -1,0 +1,26 @@
+{
+  "cdm": "~/.config/aria2/cdm",
+  "license_url": "",
+  "license_headers": {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+  },
+  "license_cookies": "",
+  "license_command": "",
+  "license_type": "STREAMING",
+  "cookies": "",
+  "cookies_from_browser": "",
+  "format": "bv*+ba/b",
+  "timeout": 30,
+  "services": {
+    "example.com": {
+      "cdm": "~/.config/aria2/cdm",
+      "license_url": "https://example.com/widevine/license",
+      "license_headers": {
+        "Referer": "https://example.com/",
+        "Origin": "https://example.com"
+      },
+      "license_cookies": "",
+      "license_type": "STREAMING"
+    }
+  }
+}

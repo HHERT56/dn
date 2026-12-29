@@ -1,0 +1,3645 @@
+#!/usr/bin/env python3
+"""dn-sr - high-recall, ranked search engine for open courses and optional torrent indexes.
+
+Architecture:
+  1. Multi-strategy query expansion generating 100+ (typically 120-280+)
+     distinct candidate queries from any course title or Udemy URL.
+  2. Deterministic candidate scoring + Maximal Marginal Relevance (MMR)
+     diversity optimization to select the strongest, least redundant queries.
+  3. Parallel multi-source fetching (TPB/apibay, SolidTorrents, 1337x mirrors)
+     with thread-safe HTTP caching, per-source throttling, circuit breaker,
+     retry/backoff, strict TLS, and proper 0-hit vs outage handling.
+  4. Multi-signal result scoring (exact phrase, ordered subsequence, IDF-like
+     token coverage, bigrams, fuzzy ratio, synonyms/stems, quality/year cues,
+     multi-source & multi-query consensus, log-scaled seeders, spam/tiny-size
+     penalties) and safe handoff: dn -> aria2c -> printable magnet.
+
+Usage:
+    dn-sr "The Complete Python Bootcamp"
+    dn-sr "https://www.udemy.com/course/the-web-developer-bootcamp/"
+    dn-sr "python bootcamp" --auto
+    dn-sr "ethical hacking" --deep --list-only
+    dn-sr "docker kubernetes" --ultra --show-candidates --explain
+    dn-sr "react" --max-queries 20 --json
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from contextlib import contextmanager
+import concurrent.futures
+import difflib
+import html as html_lib
+import json
+import math
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from http.client import IncompleteRead
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+TOOL_NAME = "dn-sr"
+VERSION = "3.0.0"
+HTTP_TIMEOUT = 18
+SLEEP_BASE = 0.9
+RETRY_HTTP = {408, 425, 429, 500, 502, 503, 504}
+DEFAULT_MIN_CANDIDATES = 120
+DEFAULT_MAX_POOL = 360
+DEFAULT_WORKERS = 4
+CURRENT_YEAR = 2026
+DEBUG = False
+
+BASE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+RE_BTIH_HEX = re.compile(r"^[0-9a-fA-F]{40}$")
+RE_BTIH_B32 = re.compile(r"^[A-Za-z2-7]{32}$")
+RE_MAGNET_HASH = re.compile(r"magnet:\?xt=urn:btih:([0-9a-zA-Z]{32,40})", re.I)
+RE_UDEMY_URL = re.compile(r"udemy\.com/(?:draft/)?courses?/([^/?#]+)", re.I)
+RE_YEAR = re.compile(r"\b(20[12][0-9])\b")
+RE_TOKEN = re.compile(r"[\w+#.]+", re.UNICODE)
+RE_BY_CLAUSE = re.compile(r"\s+(?:by|with|from|taught\s+by)\s+[A-Za-z][A-Za-z.\s'-]{2,40}$", re.I)
+RE_PARENS = re.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]")
+
+TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.tracker.cl:1337/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+)
+
+STOPWORDS: Set[str] = {
+    "a", "an", "and", "are", "as", "at", "be", "become", "best", "build",
+    "by", "course", "courses", "create", "for", "free", "from", "get",
+    "guide", "how", "in", "into", "is", "it", "its", "learn", "learning",
+    "master", "more", "new", "of", "on", "online", "or", "our", "part",
+    "step", "that", "the", "this", "to", "tutorial", "tutorials", "udemy",
+    "using", "via", "video", "videos", "with", "you", "your",
+}
+
+GENERIC_COURSE_WORDS: Set[str] = {
+    "complete", "ultimate", "bootcamp", "masterclass", "full", "zero", "hero",
+    "scratch", "pro", "total", "modern", "practical", "mega", "edition",
+    "updated", "latest", "beginner", "beginners", "intermediate", "advanced",
+    "fundamentals", "essentials", "basics", "crash", "deep", "dive", "hands",
+    "real", "world", "project", "projects", "series", "pack", "bundle",
+    "collection", "all", "one", "comprehensive", "definitive", "training",
+    "certification", "prep", "exam", "labs", "lab", "workshop", "academy",
+}
+
+TECH_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "python": ("py", "python3", "python 3"),
+    "py": ("python",),
+    "python3": ("python",),
+    "javascript": ("js", "ecmascript", "java script"),
+    "js": ("javascript",),
+    "typescript": ("ts", "type script"),
+    "ts": ("typescript",),
+    "c++": ("cpp", "cplusplus", "c plus plus"),
+    "cpp": ("c++", "cplusplus"),
+    "c#": ("csharp", "c sharp", "dotnet"),
+    "csharp": ("c#", "dotnet"),
+    "golang": ("go", "go lang"),
+    "go": ("golang",),
+    "rust": ("rustlang",),
+    "java": ("openjdk", "jdk"),
+    "kotlin": ("android",),
+    "swift": ("ios", "swiftui"),
+    "flutter": ("dart",),
+    "dart": ("flutter",),
+    "react": ("reactjs", "react.js"),
+    "reactjs": ("react", "react.js"),
+    "nextjs": ("next.js", "next js", "next"),
+    "vue": ("vuejs", "vue.js"),
+    "vuejs": ("vue", "vue.js"),
+    "angular": ("angularjs",),
+    "node": ("nodejs", "node.js"),
+    "nodejs": ("node", "node.js"),
+    "express": ("expressjs", "node"),
+    "django": ("python web",),
+    "flask": ("python web",),
+    "fastapi": ("python api",),
+    "html": ("html5",),
+    "css": ("css3",),
+    "tailwind": ("tailwindcss",),
+    "bootstrap": ("bootstrap5",),
+    "php": ("laravel",),
+    "fullstack": ("full stack", "web development", "web dev"),
+    "frontend": ("front end", "ui"),
+    "backend": ("back end", "api"),
+    "web": ("web dev", "web development", "web developer"),
+    "developer": ("dev", "development", "programming"),
+    "development": ("dev", "developer"),
+    "dev": ("developer", "development"),
+    "programming": ("coding", "developer"),
+    "coding": ("programming", "code"),
+    "cybersecurity": ("cyber security", "infosec", "security", "cyber"),
+    "cyber": ("cybersecurity", "infosec"),
+    "infosec": ("cybersecurity", "security"),
+    "pentest": ("penetration testing", "ethical hacking", "pentesting"),
+    "pentesting": ("penetration testing", "ethical hacking", "pentest"),
+    "penetration": ("pentest", "ethical hacking"),
+    "hacking": ("ethical hacking", "pentest", "security", "hack"),
+    "ethical": ("hacking", "pentest", "bug bounty"),
+    "bounty": ("bug bounty", "web security", "hacking"),
+    "xss": ("cross site scripting", "web security"),
+    "sqli": ("sql injection", "web security"),
+    "ssrf": ("server side request forgery", "web security"),
+    "oscp": ("pen-200", "penetration testing", "offensive security"),
+    "comptia": ("security+", "network+", "a+"),
+    "security+": ("comptia security", "sec+"),
+    "network+": ("comptia network", "net+"),
+    "ccna": ("cisco", "networking"),
+    "networking": ("network", "tcp ip"),
+    "network": ("networking",),
+    "malware": ("reverse engineering", "analysis"),
+    "assembly": ("x64", "x86", "asm", "reverse engineering"),
+    "linux": ("bash", "kali", "ubuntu", "shell"),
+    "kali": ("kali linux", "linux", "hacking"),
+    "bash": ("shell scripting", "linux"),
+    "powershell": ("power shell", "windows"),
+    "docker": ("containers", "containerization", "devops"),
+    "kubernetes": ("k8s", "containers", "devops"),
+    "k8s": ("kubernetes",),
+    "devops": ("dev ops", "ci cd", "cloud"),
+    "terraform": ("iac", "devops"),
+    "ansible": ("automation", "devops"),
+    "aws": ("amazon web services", "cloud"),
+    "azure": ("microsoft azure", "cloud"),
+    "gcp": ("google cloud", "cloud"),
+    "cloud": ("aws", "azure", "gcp"),
+    "sql": ("mysql", "postgresql", "database"),
+    "mysql": ("sql", "database"),
+    "postgresql": ("postgres", "psql", "sql"),
+    "postgres": ("postgresql", "psql"),
+    "mongodb": ("mongo", "nosql"),
+    "mongo": ("mongodb",),
+    "redis": ("nosql", "cache"),
+    "git": ("github", "version control"),
+    "github": ("git",),
+    "ai": ("artificial intelligence", "llm", "machine learning"),
+    "ml": ("machine learning", "ai", "data science"),
+    "dl": ("deep learning", "neural networks"),
+    "llm": ("generative ai", "ai", "langchain"),
+    "genai": ("generative ai", "ai", "llm"),
+    "nlp": ("natural language processing", "ai"),
+    "opencv": ("computer vision", "cv"),
+    "tensorflow": ("keras", "deep learning"),
+    "pytorch": ("deep learning", "torch"),
+    "pandas": ("data analysis", "data science", "python"),
+    "excel": ("spreadsheet", "vba", "power bi"),
+    "powerbi": ("power bi", "bi"),
+    "tableau": ("data visualization", "bi"),
+    "blockchain": ("web3", "solidity", "crypto"),
+    "solidity": ("web3", "ethereum", "smart contract"),
+    "unreal": ("ue5", "ue4", "game dev"),
+    "unity": ("unity3d", "game dev"),
+    "blender": ("3d", "modeling"),
+    "photoshop": ("adobe photoshop", "ps", "design"),
+    "figma": ("ui ux", "design"),
+    "wordpress": ("word press", "wp"),
+    "seo": ("digital marketing",),
+    "bootcamp": ("course", "masterclass", "complete"),
+    "masterclass": ("course", "bootcamp", "complete"),
+    "complete": ("full", "all in one"),
+    "scraping": ("web scraping", "scraper"),
+    "automation": ("automate", "scripting"),
+    "algorithms": ("dsa", "data structures"),
+    "dsa": ("data structures algorithms", "algorithms"),
+    "oop": ("object oriented programming", "object oriented"),
+    "api": ("rest api", "restful"),
+    "graphql": ("api",),
+    "microservices": ("micro services", "architecture"),
+    "testing": ("test", "qa", "automation"),
+    "math": ("mathematics", "calculus", "linear algebra"),
+    "finance": ("investing", "trading", "accounting"),
+    "arabic": ("ar",),
+}
+
+PHRASE_SYNONYMS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("web developer", ("web development", "web dev", "full stack", "fullstack")),
+    ("web development", ("web developer", "web dev", "full stack", "fullstack")),
+    ("ethical hacking", ("penetration testing", "pentest", "bug bounty", "cyber security")),
+    ("penetration testing", ("ethical hacking", "pentest", "offensive security")),
+    ("machine learning", ("ml", "ai", "data science")),
+    ("deep learning", ("dl", "neural networks", "ai")),
+    ("artificial intelligence", ("ai", "generative ai", "llm")),
+    ("data science", ("data analysis", "analytics", "pandas", "ml")),
+    ("data structures", ("dsa", "algorithms")),
+    ("reverse engineering", ("malware analysis", "assembly", "reversing")),
+    ("bug bounty", ("ethical hacking", "web security", "pentest")),
+    ("cyber security", ("cybersecurity", "infosec")),
+    ("full stack", ("fullstack", "mern", "web development")),
+    ("front end", ("frontend", "ui")),
+    ("back end", ("backend", "api")),
+    ("shell scripting", ("bash scripting", "bash", "linux")),
+    ("object oriented", ("oop",)),
+    ("rest api", ("restful api", "api")),
+    ("computer vision", ("opencv", "cv")),
+    ("game development", ("game dev", "unity", "unreal")),
+    ("ui ux", ("ux ui", "figma", "product design")),
+    ("zero to hero", ("complete", "from scratch")),
+    ("from scratch", ("zero to hero", "beginner", "complete")),
+    ("crash course", ("basics", "fundamentals", "quick start")),
+    ("amazon web services", ("aws",)),
+    ("google cloud", ("gcp",)),
+    ("microsoft azure", ("azure",)),
+    ("power bi", ("powerbi",)),
+    ("word press", ("wordpress",)),
+    ("power shell", ("powershell",)),
+    ("next js", ("nextjs", "next.js")),
+    ("node js", ("nodejs", "node.js")),
+    ("react js", ("reactjs", "react.js")),
+    ("vue js", ("vuejs", "vue.js")),
+    ("c sharp", ("csharp", "c#")),
+    ("c plus plus", ("cpp", "c++")),
+    ("sql injection", ("sqli", "web security")),
+    ("cross site scripting", ("xss", "web security")),
+)
+
+COMPOUND_SPLITS: Dict[str, str] = {
+    "cybersecurity": "cyber security",
+    "javascript": "java script",
+    "typescript": "type script",
+    "fullstack": "full stack",
+    "frontend": "front end",
+    "backend": "back end",
+    "devops": "dev ops",
+    "wordpress": "word press",
+    "powershell": "power shell",
+    "nextjs": "next js",
+    "nodejs": "node js",
+    "reactjs": "react js",
+    "vuejs": "vue js",
+    "angularjs": "angular js",
+    "tailwindcss": "tailwind css",
+    "powerbi": "power bi",
+    "microservices": "micro services",
+    "blockchain": "block chain",
+    "masterclass": "master class",
+    "bootcamp": "boot camp",
+    "pentesting": "pen testing",
+    "cplusplus": "c plus plus",
+    "csharp": "c sharp",
+    "rustlang": "rust lang",
+    "golang": "go lang",
+    "postgresql": "postgres sql",
+    "mongodb": "mongo db",
+    "database": "data base",
+    "spreadsheet": "spread sheet",
+    "photoshop": "photo shop",
+    "lightroom": "light room",
+    "webscraping": "web scraping",
+}
+
+SUFFIX_QUALIFIERS: Tuple[str, ...] = (
+    "udemy", "course", "bootcamp", "masterclass", "complete", "full",
+    "updated", "latest", "edition", "training", "tutorial", "guide",
+    "practical", "hands on", "projects", "zero to hero", "from scratch",
+    "fundamentals", "essentials", "basics", "advanced", "beginner",
+    "intermediate", "pro", "mega", "pack", "bundle", "collection",
+    "all in one", "series", "lectures", "video", "videos", "mp4",
+    "hd", "1080p", "english", "subtitles", "eng", "crash course",
+    "deep dive", "workshop", "certification", "cert", "lab", "labs",
+    "academy", "path", "track", "roadmap", "handbook", "exercises",
+    "practice", "real world", "build", "learn", "master", "new",
+    "tutflix", "coursepack", "full course", "complete course",
+    "complete guide", "complete bootcamp", "video course", "updated course",
+    "with projects", "step by step", "for beginners", "made easy",
+    "in depth", "essentials course", "training course", "study guide",
+    "prep course", "exam prep", "practice lab", "project based",
+    "developers", "engineers", "professionals", "students",
+    "2026", "2025", "2024", "2023", "2022", "2021", "2020",
+    "udemy 2026", "udemy 2025", "udemy 2024", "udemy 2023", "udemy 2022",
+    "udemy complete", "udemy full", "udemy course", "udemy bootcamp",
+    "udemy masterclass", "udemy updated", "udemy latest", "udemy projects",
+    "udemy mp4", "udemy hd", "udemy 1080p", "udemy training", "udemy guide",
+    "udemy bundle", "udemy tutorial", "udemy beginner", "udemy advanced",
+    "udemy practical", "udemy zero to hero", "udemy from scratch",
+)
+
+PREFIX_QUALIFIERS: Tuple[str, ...] = (
+    "udemy", "complete", "full", "learn", "master", "the complete",
+    "ultimate", "modern", "practical", "advanced", "beginner",
+    "hands on", "updated", "new", "2026", "2025", "2024",
+    "udemy complete", "udemy full", "udemy updated", "udemy latest",
+)
+
+SPAM_PENALTY_TERMS: Tuple[Tuple[str, float], ...] = (
+    ("keygen", 24.0),
+    ("crack only", 22.0),
+    ("patch only", 22.0),
+    ("activator", 22.0),
+    (".exe", 18.0),
+    ("setup.exe", 22.0),
+    ("nulled", 18.0),
+    ("xxx", 22.0),
+    ("porn", 22.0),
+    ("bdrip", 16.0),
+    ("bluray", 16.0),
+    ("hdts", 18.0),
+    ("camrip", 18.0),
+    ("webrip", 12.0),
+    ("hdtv", 12.0),
+    ("dvdrip", 16.0),
+    ("audiobook", 6.0),
+)
+
+BOOK_QUERY_TERMS: Set[str] = {
+    "pdf", "epub", "book", "ebook", "cheatsheet", "notes", "handbook", "slides",
+}
+
+QUALITY_POSITIVE_TERMS: Tuple[Tuple[str, float], ...] = (
+    ("udemy", 8.0),
+    ("tutflix", 3.0),
+    ("freetuts", 2.5),
+    ("course", 2.0),
+    ("bootcamp", 2.0),
+    ("masterclass", 2.0),
+    ("updated", 2.0),
+    ("complete", 1.5),
+    ("mp4", 1.5),
+    ("1080p", 1.2),
+    ("720p", 0.8),
+    ("subtitles", 1.0),
+    ("eng", 0.8),
+    ("english", 0.8),
+    ("projects", 1.0),
+    ("coursera", 2.0),
+    ("pluralsight", 2.0),
+    ("linkedin", 1.5),
+)
+
+
+class SourceError(Exception):
+    pass
+
+
+@dataclass
+class QueryContext:
+    raw: str
+    cleaned: str
+    is_udemy_url: bool
+    udemy_slug: str
+    tokens: List[str]
+    core_tokens: List[str]
+    token_weights: Dict[str, float]
+    years: List[str]
+    author_hint: str
+    bigrams: List[Tuple[str, str]]
+    expects_course: bool
+    expects_book: bool
+
+
+@dataclass
+class QueryCandidate:
+    text: str
+    strategy: str
+    fidelity: float = 1.0
+    score: float = 0.0
+    mmr_score: float = 0.0
+    tokens: Tuple[str, ...] = field(default_factory=tuple)
+    core_tokens: Tuple[str, ...] = field(default_factory=tuple)
+    canonical: str = ""
+    selected: bool = False
+    reasons: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "query": self.text,
+            "strategy": self.strategy,
+            "score": round(self.score, 2),
+            "mmr_score": round(self.mmr_score, 3),
+            "fidelity": round(self.fidelity, 2),
+            "selected": self.selected,
+            "reasons": self.reasons,
+        }
+
+
+def log(msg: str) -> None:
+    print(f"[{TOOL_NAME}] {msg}", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Thread-safe cache, throttling, circuit breaker & HTTP core
+# --------------------------------------------------------------------------
+
+class HttpCache:
+    def __init__(self, enabled: bool = True, max_entries: int = 1024) -> None:
+        self.enabled = enabled
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._data: Dict[str, bytes] = {}
+
+    def get(self, key: str) -> Optional[bytes]:
+        if not self.enabled:
+            return None
+        with self._lock:
+            return self._data.get(key)
+
+    def set(self, key: str, value: bytes) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            if len(self._data) >= self.max_entries:
+                oldest = next(iter(self._data), None)
+                if oldest is not None:
+                    self._data.pop(oldest, None)
+            self._data[key] = value
+
+
+class SourceGuard:
+    """Per-source rate-limit lock + consecutive-failure circuit breaker."""
+
+    def __init__(self, min_interval: float = 0.25, fail_threshold: int = 3) -> None:
+        self.min_interval = min_interval
+        self.fail_threshold = fail_threshold
+        self._lock = threading.Lock()
+        self._last_ts = 0.0
+        self._consec_fails = 0
+        self._opened = False
+
+    def is_open(self) -> bool:
+        with self._lock:
+            return self._opened
+
+    def acquire_slot(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            wait = self.min_interval - (now - self._last_ts)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_ts = time.monotonic()
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._consec_fails = 0
+            self._opened = False
+
+    def record_failure(self) -> bool:
+        with self._lock:
+            self._consec_fails += 1
+            if not self._opened and self._consec_fails >= self.fail_threshold:
+                self._opened = True
+                return True
+            return False
+
+
+_HTTP_CACHE = HttpCache(enabled=True)
+_SOURCE_GUARDS: Dict[str, SourceGuard] = {
+    "tpb": SourceGuard(min_interval=0.20, fail_threshold=3),
+    "solid": SourceGuard(min_interval=0.30, fail_threshold=3),
+    "1337x": SourceGuard(min_interval=0.45, fail_threshold=2),
+}
+
+
+def reset_runtime_state(use_cache: bool = True) -> None:
+    global _HTTP_CACHE
+    _HTTP_CACHE = HttpCache(enabled=use_cache)
+    for name in list(_SOURCE_GUARDS.keys()):
+        interval = 0.45 if name == "1337x" else (0.30 if name == "solid" else 0.20)
+        threshold = 2 if name == "1337x" else 3
+        _SOURCE_GUARDS[name] = SourceGuard(min_interval=interval, fail_threshold=threshold)
+    web_guards = globals().get("_WEB_GUARDS")
+    if isinstance(web_guards, dict):
+        web_guards.clear()
+
+
+TOR_PORT = 0
+
+
+def allowed_redirect(old, new):
+    a, b = urllib.parse.urlsplit(old), urllib.parse.urlsplit(new)
+    return (b.scheme == "https" and b.port in (None, 443) and not b.username
+            and (a.hostname == b.hostname or
+                 (a.hostname == "archive.org" and (b.hostname or "").endswith(".archive.org"))))
+
+
+class StrictRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed_redirect(req.full_url, newurl):
+            raise SourceError("unexpected redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+@contextmanager
+def stream_url(url, timeout, probe=False):
+    if not url.startswith("https://"):
+        raise SourceError("HTTPS required")
+    headers = dict(BASE_HEADERS, **{"Accept-Encoding": "identity"})
+    if probe:
+        headers["Range"] = "bytes=0-63"
+    if not TOR_PORT:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.build_opener(StrictRedirect()).open(req, timeout=timeout) as response:
+            yield response, response.status
+        return
+
+    import requests
+    with requests.Session() as session:
+        session.trust_env = False
+        session.proxies["https"] = f"socks5h://127.0.0.1:{TOR_PORT}"
+        for _ in range(5):
+            with session.get(url, headers=headers, timeout=timeout, stream=True,
+                             allow_redirects=False) as response:
+                if response.is_redirect:
+                    dest = urllib.parse.urljoin(url, response.headers["Location"])
+                    if not allowed_redirect(url, dest):
+                        raise SourceError("unexpected Tor redirect")
+                    url = dest
+                    continue
+                response.raise_for_status()
+                yield response.raw, response.status_code
+                return
+        raise SourceError("too many redirects")
+
+
+def http_get(
+    url: str,
+    timeout: int = HTTP_TIMEOUT,
+    retries: int = 3,
+    use_cache: bool = True,
+) -> bytes:
+    if use_cache:
+        cached = _HTTP_CACHE.get(url)
+        if cached is not None:
+            return cached
+
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, retries + 1):
+        try:
+            with stream_url(url, timeout) as (resp, status):
+                if status != 200:
+                    raise SourceError(f"HTTP {status}")
+                data = resp.read(6_000_001)
+                if len(data) > 6_000_000:
+                    raise SourceError("metadata too large")
+            if use_cache:
+                _HTTP_CACHE.set(url, data)
+            return data
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            code = getattr(exc, "code", 0)
+            try:
+                exc.close()
+            except Exception:
+                pass
+            if code in RETRY_HTTP and attempt < retries:
+                time.sleep(SLEEP_BASE * attempt)
+                continue
+            raise SourceError(f"HTTP {code} for {url[:80]}") from exc
+        except (ssl.SSLError, urllib.error.URLError) as exc:
+            raise SourceError(f"secure connection failed: {exc}") from exc
+        except (socket.timeout, TimeoutError, IncompleteRead, OSError) as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(SLEEP_BASE * attempt)
+                continue
+            raise SourceError(f"network error: {exc}") from exc
+    raise SourceError(f"retries exhausted: {last_exc}")
+
+
+def http_json(url: str, timeout: int = HTTP_TIMEOUT, use_cache: bool = True) -> Any:
+    raw = http_get(url, timeout=timeout, use_cache=use_cache)
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except json.JSONDecodeError as exc:
+        raise SourceError(f"invalid JSON from {url[:60]}: {exc}") from exc
+
+
+# --------------------------------------------------------------------------
+# Data helpers
+# --------------------------------------------------------------------------
+
+def safe_to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(str(value).strip().replace(",", "") or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_size(text: str) -> int:
+    m = re.search(r"([\d.,]+)\s*(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)", str(text), re.I)
+    if not m:
+        return 0
+    try:
+        num = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return 0
+    unit = m.group(2).upper().replace("I", "")
+    mult = {"B": 1, "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4}
+    return int(num * mult.get(unit, 1))
+
+
+def fmt_size(n: int) -> str:
+    if not n:
+        return "?"
+    gb = n / 1e9
+    if gb >= 1:
+        return f"{gb:.1f}GB"
+    if n >= 1e6:
+        return f"{n / 1e6:.0f}MB"
+    return f"{n / 1e3:.0f}KB"
+
+
+def make_magnet(info_hash: str, name: str) -> Optional[str]:
+    """Accept hexadecimal or base32 BTIH."""
+    h = (info_hash or "").strip()
+    if not (RE_BTIH_HEX.match(h) or RE_BTIH_B32.match(h)):
+        return None
+    dn_name = (name or "").strip()[:200]
+    magnet = f"magnet:?xt=urn:btih:{h}&dn={urllib.parse.quote(dn_name, safe='')}"
+    magnet += "".join(f"&tr={urllib.parse.quote(t, safe='')}" for t in TRACKERS)
+    return magnet
+
+
+def extract_hash_from_magnet(magnet: str) -> Optional[str]:
+    m = RE_MAGNET_HASH.search(magnet or "")
+    if not m:
+        return None
+    value = m.group(1)
+    if RE_BTIH_B32.fullmatch(value):
+        return base64.b32decode(value.upper()).hex()
+    return value.lower() if RE_BTIH_HEX.fullmatch(value) else None
+
+
+# --------------------------------------------------------------------------
+# Tokenization, stemming & normalization
+# --------------------------------------------------------------------------
+
+def normalize_text(text: str) -> str:
+    t = html_lib.unescape(text or "")
+    t = t.replace("_", " ").replace("–", " ").replace("—", " ")
+    t = re.sub(r"[|/\\:;,\!\?\(\)\[\]\{\}\"'`~]+", " ", t)
+    t = re.sub(r"(?<!\w)\.+|\.+(?!\w)", " ", t)
+    t = re.sub(r"\s*-\s*", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def tokenize(text: str) -> List[str]:
+    norm = normalize_text(text).lower()
+    raw_tokens = RE_TOKEN.findall(norm)
+    out: List[str] = []
+    for tok in raw_tokens:
+        tok = tok.strip(".")
+        if tok:
+            out.append(tok)
+    return out
+
+
+def canonical_key(text: str) -> str:
+    return " ".join(tokenize(text))
+
+
+def light_stem(word: str) -> str:
+    """Fast conservative English stemmer (no external deps)."""
+    w = word.lower()
+    if len(w) <= 3 or not w.isalpha():
+        return w
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith("ing") and len(w) > 5:
+        base = w[:-3]
+        if len(base) >= 3 and base[-1] == base[-2]:
+            base = base[:-1]
+        return base
+    if w.endswith("ers") and len(w) > 5:
+        return w[:-3]
+    if w.endswith("er") and len(w) > 4:
+        return w[:-2]
+    if w.endswith("ed") and len(w) > 4:
+        return w[:-2]
+    if w.endswith("es") and len(w) > 4 and w[-3] in "sxzho":
+        return w[:-2]
+    if w.endswith("s") and not w.endswith("ss") and len(w) > 3:
+        return w[:-1]
+    return w
+
+
+def morphological_variants(token: str) -> List[str]:
+    w = token.lower()
+    variants: List[str] = []
+    if w in COMPOUND_SPLITS:
+        variants.append(COMPOUND_SPLITS[w])
+    stem = light_stem(w)
+    if stem != w and len(stem) >= 3:
+        variants.append(stem)
+    if w.isalpha() and len(w) >= 4:
+        if w.endswith("ing"):
+            base = w[:-3]
+            if len(base) >= 3:
+                variants.extend([base, base + "er"])
+        elif w.endswith("er"):
+            base = w[:-2]
+            if len(base) >= 3:
+                variants.extend([base, base + "ing"])
+        elif w.endswith("s") and not w.endswith("ss"):
+            variants.append(w[:-1])
+        elif w not in {
+            "data", "software", "hardware", "code", "coding", "security",
+            "info", "media", "news", "math", "physics", "music", "audio",
+            "series", "devops", "aws", "azure", "gcp", "linux", "python",
+            "java", "rust", "react", "docker", "bootcamp", "masterclass",
+            "wordpress", "bash", "html", "css", "sql", "mysql", "redis",
+            "money", "traffic", "marketing", "finance", "english", "arabic",
+        }:
+            variants.append(w + "s")
+    if "." in w:
+        variants.append(w.replace(".", ""))
+        variants.append(w.replace(".", " "))
+    seen: Set[str] = {w}
+    out: List[str] = []
+    for v in variants:
+        vc = canonical_key(v)
+        if vc and vc not in seen:
+            seen.add(vc)
+            out.append(vc)
+    return out
+
+
+def _estimate_token_weight(tok: str, pos: int, total: int) -> float:
+    tl = tok.lower()
+    if tl in STOPWORDS:
+        return 0.15
+    if tl in GENERIC_COURSE_WORDS:
+        return 0.55
+    weight = 1.0
+    if any(ch in tl for ch in ("+", "#", ".")):
+        weight += 0.9
+    if any(ch.isdigit() for ch in tl) and not RE_YEAR.fullmatch(tl):
+        weight += 0.5
+    if tl in TECH_SYNONYMS:
+        weight += 0.65
+    weight += min(0.75, max(0, len(tl) - 3) * 0.10)
+    if total > 1:
+        weight += 0.15 * (1.0 - pos / max(1, total - 1))
+    return weight
+
+
+def parse_input_context(raw: str) -> QueryContext:
+    raw = (raw or "").strip()
+    is_udemy = False
+    udemy_slug = ""
+    author_hint = ""
+    working = raw
+
+    if "udemy.com" in raw.lower():
+        m = RE_UDEMY_URL.search(raw)
+        if m:
+            is_udemy = True
+            udemy_slug = urllib.parse.unquote(m.group(1)).strip().strip("/")
+            working = re.sub(r"-\d{5,}$", "", udemy_slug)
+            working = working.replace("-", " ").replace("_", " ")
+        else:
+            working = ""
+
+    am = RE_BY_CLAUSE.search(working)
+    if am:
+        author_hint = normalize_text(am.group(0)).strip()
+
+    cleaned_no_parens = RE_PARENS.sub(" ", working)
+    cleaned = normalize_text(cleaned_no_parens) or normalize_text(working)
+    tokens = tokenize(cleaned)
+    years = RE_YEAR.findall(cleaned)
+
+    core_tokens = [
+        t for t in tokens
+        if t not in STOPWORDS and not RE_YEAR.fullmatch(t) and len(t) >= 1
+    ]
+    if not core_tokens:
+        core_tokens = [t for t in tokens if len(t) >= 2] or list(tokens)
+
+    token_weights: Dict[str, float] = {}
+    for idx, tok in enumerate(tokens):
+        w = _estimate_token_weight(tok, idx, len(tokens))
+        if tok not in token_weights or w > token_weights[tok]:
+            token_weights[tok] = w
+
+    bigrams = [
+        (core_tokens[i], core_tokens[i + 1])
+        for i in range(len(core_tokens) - 1)
+    ]
+    tok_set = set(tokens)
+    expects_book = bool(tok_set & BOOK_QUERY_TERMS)
+    expects_course = is_udemy or not expects_book
+
+    return QueryContext(
+        raw=raw,
+        cleaned=cleaned,
+        is_udemy_url=is_udemy,
+        udemy_slug=udemy_slug,
+        tokens=tokens,
+        core_tokens=core_tokens,
+        token_weights=token_weights,
+        years=years,
+        author_hint=author_hint,
+        bigrams=bigrams,
+        expects_course=expects_course,
+        expects_book=expects_book,
+    )
+
+
+# --------------------------------------------------------------------------
+# Stage 1 & 2: 100+ Candidate Generation + Scoring + MMR Optimization
+# --------------------------------------------------------------------------
+
+def _token_specificity_sort(tokens: Sequence[str], ctx: QueryContext) -> List[str]:
+    return sorted(
+        tokens,
+        key=lambda t: (-ctx.token_weights.get(t, 1.0), -len(t), t),
+    )
+
+
+def _join_clean(words: Sequence[str]) -> str:
+    return re.sub(r"\s+", " ", " ".join(w for w in words if w)).strip()
+
+
+def _dot_variant(phrase: str) -> str:
+    words = [w for w in normalize_text(phrase).split() if w]
+    return ".".join(words) if len(words) >= 2 else phrase
+
+
+def generate_query_candidates(
+    ctx: QueryContext,
+    min_candidates: int = DEFAULT_MIN_CANDIDATES,
+    max_pool: int = DEFAULT_MAX_POOL,
+) -> List[QueryCandidate]:
+    """Generate 100+ distinct, structured search candidates across 10 strategies."""
+    pool: Dict[str, QueryCandidate] = {}
+    short_exact_ok = {"go", "ai", "ml", "c#", "js", "ts", "py", "dl", "cv", "os"}
+
+    def add(text: str, strategy: str, fidelity: float) -> None:
+        t = re.sub(r"\s+", " ", (text or "")).strip()
+        if len(t) < 2:
+            return
+        if len(t) < 3 and t.lower() not in short_exact_ok:
+            return
+        ck = canonical_key(t)
+        if not ck:
+            return
+        is_dot = (
+            "." in t
+            and " " not in t
+            and len(t.split(".")) >= 2
+            and canonical_key(t.replace(".", " ")) != t.lower()
+        )
+        dedup_key = f"dot:{t.lower()}" if is_dot else ck
+        toks = tuple(tokenize(t))
+        core_toks = tuple(w for w in toks if w not in STOPWORDS)
+        existing = pool.get(dedup_key)
+        if existing is None:
+            pool[dedup_key] = QueryCandidate(
+                text=t,
+                strategy=strategy,
+                fidelity=fidelity,
+                tokens=toks,
+                core_tokens=core_toks,
+                canonical=ck,
+            )
+        elif fidelity > existing.fidelity:
+            existing.text = t
+            existing.strategy = strategy
+            existing.fidelity = fidelity
+            existing.tokens = toks
+            existing.core_tokens = core_toks
+
+    tokens = ctx.tokens
+    core = ctx.core_tokens
+    non_generic_core = [t for t in core if t not in GENERIC_COURSE_WORDS] or list(core)
+    ranked_core = _token_specificity_sort(core, ctx)
+    ranked_anchors = _token_specificity_sort(non_generic_core, ctx)
+
+    # 1. Exact, slug, cleaned & core forms
+    if ctx.cleaned:
+        add(ctx.cleaned, "exact", 1.00)
+    if ctx.author_hint:
+        no_author = normalize_text(RE_BY_CLAUSE.sub("", ctx.cleaned))
+        if no_author:
+            add(no_author, "author_strip", 0.97)
+    if core:
+        add(_join_clean(core), "core", 0.98)
+        no_gen = _join_clean(non_generic_core)
+        if no_gen:
+            add(no_gen, "anchor_core", 0.96)
+    if tokens:
+        no_stop = _join_clean([t for t in tokens if t not in STOPWORDS])
+        if no_stop:
+            add(no_stop, "no_stopwords", 0.97)
+    if ctx.udemy_slug:
+        add(ctx.udemy_slug.replace("-", " "), "udemy_slug", 0.98)
+        add(ctx.udemy_slug, "udemy_slug_raw", 0.80)
+
+    # 2. Sliding-window n-grams (2..5)
+    for seq_name, seq, base_fid in (
+        ("ngram_core", core, 0.93),
+        ("ngram_anchor", non_generic_core, 0.91),
+    ):
+        n = len(seq)
+        for win in (5, 4, 3, 2):
+            if n < win:
+                continue
+            for i in range(n - win + 1):
+                sub = _join_clean(seq[i:i + win])
+                edge_bonus = 0.02 if i == 0 else (0.01 if i + win == n else 0.0)
+                add(sub, f"{seq_name}_{win}", min(0.95, base_fid - (n - win) * 0.02 + edge_bonus))
+
+    # 3. Leave-One-Out & Leave-Two-Out ordered subsets
+    if len(core) >= 3:
+        for i in range(len(core)):
+            sub = core[:i] + core[i + 1:]
+            dropped_w = ctx.token_weights.get(core[i], 1.0)
+            fid = max(0.76, 0.94 - dropped_w * 0.06)
+            add(_join_clean(sub), "drop_one", fid)
+    if len(core) >= 4:
+        for i in range(len(core)):
+            for j in range(i + 1, len(core)):
+                if len(pool) >= max_pool - 80:
+                    break
+                sub = [core[k] for k in range(len(core)) if k not in (i, j)]
+                if len(sub) >= 2:
+                    add(_join_clean(sub), "drop_two", 0.82)
+
+    # 4. Anchor combinations
+    if len(core) >= 2:
+        add(_join_clean([core[0], core[-1]]), "first_last", 0.85)
+    for k in (2, 3, 4):
+        if len(ranked_core) >= k:
+            add(_join_clean(ranked_core[:k]), f"top_anchors_{k}", 0.90)
+        if len(ranked_anchors) >= k:
+            add(_join_clean(ranked_anchors[:k]), f"top_tech_{k}", 0.89)
+    if len(ranked_anchors) >= 2:
+        top = ranked_anchors[:4]
+        for i in range(len(top)):
+            for j in range(i + 1, len(top)):
+                add(_join_clean([top[i], top[j]]), "anchor_pair", 0.86)
+                add(_join_clean([top[j], top[i]]), "anchor_pair_rev", 0.83)
+
+    # 5. Reorderings / rotations
+    if 2 <= len(core) <= 5:
+        add(_join_clean(list(reversed(core))), "reversed", 0.83)
+        if ranked_core != core:
+            add(_join_clean(ranked_core), "idf_ordered", 0.89)
+        for shift in range(1, min(len(core), 4)):
+            add(_join_clean(core[shift:] + core[:shift]), "rotated", 0.82)
+
+    # 6. Compound splits, compound joins & morphological variants
+    if core:
+        for i in range(len(core) - 1):
+            joined_tok = core[i] + core[i + 1]
+            if joined_tok in COMPOUND_SPLITS or joined_tok in TECH_SYNONYMS:
+                alt = list(core)
+                alt[i:i + 2] = [joined_tok]
+                add(_join_clean(alt), "compound_join", 0.91)
+                add(joined_tok, "compound_join_anchor", 0.72)
+
+        for i, tok in enumerate(core):
+            for mv in morphological_variants(tok):
+                alt = list(core)
+                alt[i] = mv
+                add(_join_clean(alt), "morphology", 0.89)
+
+    # 7. Tech domain phrase & token synonyms
+    core_str = _join_clean(core).lower()
+    for phrase, syns in PHRASE_SYNONYMS:
+        if phrase in core_str:
+            for syn in syns:
+                replaced = re.sub(rf"\b{re.escape(phrase)}\b", syn, core_str)
+                add(replaced, "phrase_synonym", 0.84)
+                add(f"{replaced} udemy", "phrase_synonym_udemy", 0.85)
+                if non_generic_core and syn not in non_generic_core:
+                    add(f"{syn} {non_generic_core[0]}", "phrase_synonym_pair", 0.76)
+
+    for i, tok in enumerate(core):
+        syns = TECH_SYNONYMS.get(tok.lower(), ())
+        for syn in syns:
+            alt = list(core)
+            alt[i] = syn
+            add(_join_clean(alt), "token_synonym", 0.83)
+            if ranked_anchors and ranked_anchors[0] != tok:
+                add(_join_clean([ranked_anchors[0], syn]), "anchor_synonym", 0.79)
+                add(_join_clean([syn, ranked_anchors[0]]), "anchor_synonym_rev", 0.76)
+
+    # 8. Base phrases for scene-dot & structured expansions
+    bases: List[Tuple[str, float]] = []
+    seen_bases: Set[str] = set()
+    for cand_base, fid in (
+        (_join_clean(core), 0.95),
+        (_join_clean(non_generic_core), 0.93),
+        (_join_clean(core[:3]), 0.90),
+        (_join_clean(core[:4]), 0.91),
+        (_join_clean(ranked_anchors[:2]), 0.88),
+        (_join_clean(ranked_anchors[:3]), 0.89),
+        (_join_clean(core[:2]), 0.87),
+        (ctx.cleaned, 0.92),
+    ):
+        ck = canonical_key(cand_base)
+        if ck and ck not in seen_bases and len(ck) >= 2:
+            seen_bases.add(ck)
+            bases.append((cand_base, fid))
+    if not bases and ctx.cleaned:
+        bases.append((ctx.cleaned, 0.90))
+
+    primary_base = bases[0][0]
+    primary_tokens = set(tokenize(primary_base))
+
+    # Dot-separated scene variants
+    for base, fid in bases[:4]:
+        if len(base.split()) >= 2:
+            add(_dot_variant(base), "scene_dot", fid * 0.86)
+            if "udemy" not in primary_tokens:
+                add(_dot_variant(f"Udemy {base}"), "scene_dot_udemy", fid * 0.88)
+
+    # 9. Systematic suffix & prefix qualifier expansions
+    for qual in SUFFIX_QUALIFIERS:
+        q_toks = set(tokenize(qual))
+        if not q_toks.issubset(primary_tokens):
+            if qual == "udemy":
+                fid = 0.93
+            elif qual in ("course", "bootcamp", "masterclass", "complete", "full", "updated"):
+                fid = 0.86
+            elif qual in ("2026", "2025", "2024"):
+                fid = 0.80
+            elif qual.startswith("udemy "):
+                fid = 0.88 if any(y in qual for y in ("2026", "2025", "2024")) else 0.83
+            else:
+                fid = 0.72
+            add(f"{primary_base} {qual}", "suffix_qualifier", fid)
+
+    for qual in PREFIX_QUALIFIERS:
+        q_toks = set(tokenize(qual))
+        if not q_toks.issubset(primary_tokens):
+            fid = 0.92 if qual == "udemy" else 0.79
+            add(f"{qual} {primary_base}", "prefix_qualifier", fid)
+
+    if ctx.years:
+        stripped = _join_clean([t for t in core if not RE_YEAR.fullmatch(t)])
+        if stripped:
+            add(stripped, "year_stripped", 0.92)
+            add(f"{stripped} udemy", "year_stripped_udemy", 0.93)
+            for y in ("2026", "2025", "2024", "2023"):
+                if y not in ctx.years:
+                    add(f"{stripped} {y}", "year_alt", 0.81)
+
+    extra_qualifiers = (
+        "with source code", "with exercises", "full tutorial", "full training",
+        "complete tutorial", "complete training", "udemy lectures", "udemy pack",
+        "udemy series", "udemy labs", "udemy videos", "udemy academy",
+        "crash course 2026", "crash course 2025", "bootcamp 2026", "bootcamp 2025",
+        "masterclass 2026", "masterclass 2025", "complete 2026", "complete 2025",
+        "course 2026", "course 2025", "course 2024", "updated 2026", "updated 2025",
+        "updated 2024", "zero to hero 2026", "zero to hero 2025",
+        "from scratch 2026", "from scratch 2025", "for beginners 2026",
+        "for beginners 2025", "projects 2026", "projects 2025",
+        "bootcamp udemy", "masterclass udemy", "complete udemy", "full udemy",
+        "updated udemy", "latest udemy", "projects udemy", "guide udemy",
+        "training udemy", "tutorial udemy", "practical udemy", "advanced udemy",
+        "fundamentals udemy", "essentials udemy", "certification udemy",
+    )
+    if len(pool) < min_candidates:
+        for base, fid in bases[:4]:
+            btoks = set(tokenize(base))
+            for qual in SUFFIX_QUALIFIERS:
+                if len(pool) >= max(min_candidates + 20, max_pool):
+                    break
+                if not set(tokenize(qual)).issubset(btoks):
+                    add(f"{base} {qual}", "secondary_suffix", fid * 0.78)
+            if len(pool) >= min_candidates + 20:
+                break
+
+    if len(pool) < min_candidates:
+        for qual in extra_qualifiers:
+            if len(pool) >= min_candidates + 25:
+                break
+            add(f"{primary_base} {qual}", "extended_course", 0.68)
+
+    # 10. Single highest-specificity anchor fallbacks
+    for idx, anchor in enumerate(ranked_anchors[:3]):
+        if len(anchor) >= 3 or anchor.lower() in short_exact_ok:
+            add(anchor, "single_anchor", 0.64 - idx * 0.04)
+            add(f"{anchor} udemy", "single_anchor_udemy", 0.74 - idx * 0.04)
+
+    return list(pool.values())[:max_pool]
+
+
+def score_query_candidate(cand: QueryCandidate, ctx: QueryContext) -> float:
+    """Score a query candidate from 0-100 balancing precision, recall & fidelity."""
+    reasons: List[str] = []
+    c_toks = list(cand.tokens)
+    c_core = list(cand.core_tokens) or c_toks
+    c_set = set(c_toks)
+    orig_core = ctx.core_tokens or ctx.tokens
+    total_orig_weight = sum(ctx.token_weights.get(t, 1.0) for t in orig_core) or 1.0
+
+    matched_w = 0.0
+    for tok in orig_core:
+        wt = ctx.token_weights.get(tok, 1.0)
+        if tok in c_set:
+            matched_w += wt
+        elif any(light_stem(ct) == light_stem(tok) for ct in c_set):
+            matched_w += wt * 0.85
+        elif any(
+            (syn in c_set if " " not in syn else syn in cand.canonical)
+            for syn in TECH_SYNONYMS.get(tok.lower(), ())
+        ):
+            matched_w += wt * 0.65
+    coverage = min(1.0, matched_w / total_orig_weight)
+    cov_pts = coverage * 38.0
+    reasons.append(f"cov:{coverage:.2f}")
+
+    n_tok = len(c_toks)
+    if 2 <= n_tok <= 5:
+        len_pts = 20.0
+    elif n_tok == 6:
+        len_pts = 16.0
+    elif n_tok == 1:
+        len_pts = 7.5 if len(cand.text) >= 5 else 4.0
+    elif n_tok == 7:
+        len_pts = 12.0
+    else:
+        len_pts = max(3.0, 20.0 - (n_tok - 5) * 3.0)
+
+    if len(cand.text) > 65:
+        len_pts -= min(6.0, (len(cand.text) - 65) * 0.15)
+    reasons.append(f"tok:{n_tok}")
+
+    fid_pts = cand.fidelity * 22.0
+
+    bonus = 0.0
+    if ctx.bigrams:
+        bg_hits = sum(1 for a, b in ctx.bigrams if f"{a} {b}" in cand.canonical)
+        bonus += min(8.0, (bg_hits / len(ctx.bigrams)) * 8.0)
+
+    if ctx.cleaned and cand.canonical == canonical_key(ctx.cleaned):
+        bonus += 6.0
+        reasons.append("exact")
+
+    if "udemy" in c_set and ctx.expects_course:
+        bonus += 5.5
+        reasons.append("udemy+")
+    elif "udemy" in c_set and ctx.is_udemy_url:
+        bonus += 6.0
+
+    top_anchors = _token_specificity_sort(orig_core, ctx)
+    if top_anchors and c_toks and c_toks[0] == top_anchors[0]:
+        bonus += 2.5
+        reasons.append("lead-anchor")
+
+    penalty = 0.0
+    orig_set = set(ctx.tokens)
+    extra_toks = [t for t in c_toks if t not in orig_set and t != "udemy"]
+    if len(extra_toks) >= 2:
+        penalty += (len(extra_toks) - 1) * 2.5
+    if not c_core:
+        penalty += 30.0
+    if len(cand.text) <= 2:
+        penalty += 20.0
+    if cand.strategy.startswith("scene_dot"):
+        penalty += 2.0
+    if cand.strategy == "morphology":
+        penalty += 3.5
+    if cand.strategy == "prefix_qualifier" and "udemy" not in c_set:
+        penalty += 4.0
+
+    score = max(0.0, min(100.0, cov_pts + len_pts + fid_pts + bonus - penalty))
+    cand.score = score
+    cand.reasons = reasons
+    return score
+
+
+def _jaccard_tokens(a: Set[str], b: Set[str]) -> float:
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def optimize_query_candidates(
+    ctx: QueryContext,
+    candidates: List[QueryCandidate],
+    max_queries: int = 8,
+    mmr_lambda: float = 0.68,
+) -> Tuple[List[QueryCandidate], List[QueryCandidate]]:
+    """Score all 100+ candidates and pick top-N diversified queries via MMR."""
+    for cand in candidates:
+        score_query_candidate(cand, ctx)
+
+    ranked = sorted(
+        candidates,
+        key=lambda c: (-c.score, -c.fidelity, len(c.tokens), c.text),
+    )
+    if not ranked:
+        return [], []
+
+    limit = max(1, min(max_queries, len(ranked)))
+    selected: List[QueryCandidate] = []
+    remaining = list(ranked)
+
+    first = remaining.pop(0)
+    first.selected = True
+    first.mmr_score = first.score / 100.0
+    selected.append(first)
+
+    if len(selected) < limit and ctx.expects_course and "udemy" not in first.tokens:
+        udemy_idx = next(
+            (i for i, c in enumerate(remaining) if "udemy" in c.tokens and c.score >= first.score * 0.72),
+            None,
+        )
+        if udemy_idx is not None:
+            u = remaining.pop(udemy_idx)
+            u.selected = True
+            u.mmr_score = u.score / 100.0
+            selected.append(u)
+
+    if len(selected) < limit and len(first.tokens) > 4:
+        short_idx = next(
+            (
+                i for i, c in enumerate(remaining)
+                if 2 <= len(c.core_tokens) <= 3
+                and c.strategy in (
+                    "core", "anchor_core", "ngram_core_2", "ngram_core_3",
+                    "top_anchors_2", "top_anchors_3", "top_tech_2",
+                )
+            ),
+            None,
+        )
+        if short_idx is not None:
+            sc = remaining.pop(short_idx)
+            sc.selected = True
+            sc.mmr_score = sc.score / 100.0
+            selected.append(sc)
+
+    while len(selected) < limit and remaining:
+        best_idx = 0
+        best_mmr = -1e9
+        sel_strategies = {s.strategy for s in selected}
+        for idx, cand in enumerate(remaining):
+            c_set = set(cand.tokens)
+            max_sim = max(
+                (
+                    1.0 if cand.canonical == s.canonical and cand.text.lower() == s.text.lower()
+                    else _jaccard_tokens(c_set, set(s.tokens))
+                )
+                for s in selected
+            )
+            novelty_boost = 0.04 if cand.strategy not in sel_strategies else 0.0
+            mmr = mmr_lambda * (cand.score / 100.0) - (1.0 - mmr_lambda) * max_sim + novelty_boost
+            if mmr > best_mmr:
+                best_mmr = mmr
+                best_idx = idx
+        chosen = remaining.pop(best_idx)
+        chosen.selected = True
+        chosen.mmr_score = best_mmr
+        selected.append(chosen)
+
+    return ranked, selected
+
+
+def build_search_plan(
+    raw: str,
+    max_queries: int = 8,
+    min_candidates: int = DEFAULT_MIN_CANDIDATES,
+    max_pool: int = DEFAULT_MAX_POOL,
+) -> Tuple[QueryContext, List[QueryCandidate], List[QueryCandidate]]:
+    ctx = parse_input_context(raw)
+    if not ctx.cleaned:
+        return ctx, [], []
+    candidates = generate_query_candidates(
+        ctx,
+        min_candidates=max(100, min_candidates),
+        max_pool=max(max_pool, min_candidates + 40),
+    )
+    all_ranked, selected = optimize_query_candidates(ctx, candidates, max_queries=max_queries)
+    return ctx, all_ranked, selected
+
+
+def search_terms(raw: str, max_queries: int = 8) -> List[str]:
+    """Backward-compatible helper returning optimized search phrases."""
+    _ctx, _all, selected = build_search_plan(raw, max_queries=max_queries)
+    return [c.text for c in selected]
+
+
+# --------------------------------------------------------------------------
+# Source 1: TPB (apibay.org)
+# --------------------------------------------------------------------------
+
+def _tpb_parse(data: Any) -> List[Dict[str, Any]]:
+    if isinstance(data, dict) or not isinstance(data, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        if safe_to_int(item.get("id")) <= 0:
+            continue
+        name = html_lib.unescape(str(item.get("name") or "")).strip()
+        magnet = make_magnet(str(item.get("info_hash") or ""), name)
+        if not name or not magnet:
+            continue
+        out.append({
+            "name": name,
+            "magnet": magnet,
+            "seeders": max(0, safe_to_int(item.get("seeders"))),
+            "size": max(0, safe_to_int(item.get("size"))),
+            "source": "TPB",
+        })
+    return out
+
+
+def tpb_search(phrase: str, use_cache: bool = True) -> List[Dict[str, Any]]:
+    q = urllib.parse.quote(phrase)
+    last_err: Optional[SourceError] = None
+    any_ok = False
+    for url in (
+        f"https://apibay.org/q.php?q={q}&cat=200",
+        f"https://apibay.org/q.php?q={q}",
+    ):
+        try:
+            items = _tpb_parse(http_json(url, use_cache=use_cache))
+            any_ok = True
+        except SourceError as exc:
+            last_err = exc
+            continue
+        if items:
+            return items
+    if any_ok:
+        return []
+    raise SourceError(f"TPB unreachable: {last_err}")
+
+
+# --------------------------------------------------------------------------
+# Source 2: SolidTorrents (.to -> .net)
+# --------------------------------------------------------------------------
+
+SOLID_MIRRORS = ("https://solidtorrents.to", "https://solidtorrents.net")
+
+
+def _solid_items(data: Any) -> Optional[List[Any]]:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("results", "torrents", "data"):
+            if isinstance(data.get(key), list):
+                return data[key]
+    return None
+
+
+def solid_search(phrase: str, use_cache: bool = True) -> List[Dict[str, Any]]:
+    q = urllib.parse.quote(phrase)
+    last_err: Optional[SourceError] = None
+    any_ok = False
+    for base in SOLID_MIRRORS:
+        try:
+            data = http_json(f"{base}/api/v1/search?q={q}", use_cache=use_cache)
+        except SourceError as exc:
+            last_err = exc
+            continue
+        results = _solid_items(data)
+        if results is None:
+            continue
+        any_ok = True
+        out: List[Dict[str, Any]] = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            name = html_lib.unescape(
+                str(item.get("title") or item.get("name") or "")
+            ).strip()
+            raw_hash = str(
+                item.get("infohash") or item.get("info_hash") or item.get("hash") or ""
+            )
+            magnet = make_magnet(raw_hash, name)
+            if not name or not magnet:
+                continue
+            size_val = item.get("size")
+            size = (
+                safe_to_int(size_val)
+                if isinstance(size_val, (int, float))
+                else parse_size(str(size_val))
+            )
+            out.append({
+                "name": name,
+                "magnet": magnet,
+                "seeders": max(0, safe_to_int(item.get("seeders") or item.get("seeds"))),
+                "size": max(0, size),
+                "source": "Solid",
+            })
+        if out:
+            return out
+    if any_ok:
+        return []
+    raise SourceError(f"SolidTorrents unreachable: {last_err}")
+
+
+# --------------------------------------------------------------------------
+# Source 3: 1337x (HTML, 5 mirrors)
+# --------------------------------------------------------------------------
+
+X1337_MIRRORS = (
+    "https://www.1337x.to",
+    "https://1337x.to",
+    "https://www.1337x.st",
+    "https://www.1337x.gd",
+    "https://x1337x.se",
+)
+
+
+def _x1337_links(html: str, limit: int = 12) -> List[Tuple[str, str, str]]:
+    out: List[Tuple[str, str, str]] = []
+    seen: Set[str] = set()
+    for m in re.finditer(
+        r'href="((?:https?://[^"]+?)?/torrent/(\d+)/([a-zA-Z0-9_.-]+?)/?)"', html
+    ):
+        href, tid, slug = m.group(1), m.group(2), m.group(3)
+        if tid in seen:
+            continue
+        seen.add(tid)
+        out.append((href, tid, slug))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _x1337_title(page: str, slug: str) -> str:
+    m = re.search(r"<h1[^>]*>(.*?)</h1>", page, re.I | re.S)
+    if m:
+        cleaned = re.sub(r"<[^>]+>", "", m.group(1))
+        cleaned = html_lib.unescape(cleaned).strip()
+        if cleaned:
+            return cleaned
+    return slug.replace("-", " ").strip()
+
+
+def _x1337_seeds(page: str) -> int:
+    for pat in (
+        r'class="seeds"[^>]*>\s*([\d,]+)',
+        r">\s*Seeders?\s*[\s:]*([\d,]+)",
+        r'seeders?["\s:]{0,4}([\d,]{1,12})',
+    ):
+        m = re.search(pat, page, re.I)
+        if m:
+            return max(0, safe_to_int(m.group(1)))
+    return 0
+
+
+def _x1337_size(page: str) -> int:
+    m = re.search(r"Total size[^<]*<[^>]+>\s*([\d.,]+\s*[KMGT]i?B)", page, re.I)
+    return parse_size(m.group(1)) if m else 0
+
+
+def x1337_search(phrase: str, use_cache: bool = True) -> List[Dict[str, Any]]:
+    q = urllib.parse.quote(phrase)
+    any_ok = False
+    for base in X1337_MIRRORS:
+        try:
+            html = http_get(
+                f"{base}/search/{q}/1/", timeout=14, use_cache=use_cache
+            ).decode("utf-8", "replace")
+        except SourceError:
+            continue
+        if "cf-chl" in html or "Just a moment" in html:
+            log(f"1337x {base}: Cloudflare challenge — trying next mirror")
+            continue
+        any_ok = True
+        links = _x1337_links(html)
+        if not links:
+            return []
+        items: List[Dict[str, Any]] = []
+        for href, _tid, slug in links:
+            detail_url = urllib.parse.urljoin(base + "/", href)
+            if not allowed_redirect(base, detail_url):
+                continue
+            try:
+                page = http_get(
+                    detail_url, timeout=14, use_cache=use_cache
+                ).decode("utf-8", "replace")
+            except SourceError:
+                continue
+            mh = RE_MAGNET_HASH.search(page)
+            if not mh:
+                continue
+            title = _x1337_title(page, slug)
+            magnet = make_magnet(mh.group(1), title)
+            if not magnet:
+                continue
+            items.append({
+                "name": title,
+                "magnet": magnet,
+                "seeders": _x1337_seeds(page),
+                "size": _x1337_size(page),
+                "source": "1337x",
+            })
+        if items:
+            return items
+    if any_ok:
+        return []
+    raise SourceError("all 1337x mirrors unreachable")
+
+
+SOURCES: List[Tuple[str, Callable[..., List[Dict[str, Any]]]]] = [
+    ("tpb", tpb_search),
+    ("solid", solid_search),
+    ("1337x", x1337_search),
+]
+
+
+# --------------------------------------------------------------------------
+# Web research layer: multi-engine search over a 467-site catalog
+# --------------------------------------------------------------------------
+
+SEARCH_ENGINES = {
+    "bing": "https://www.bing.com/search?q={q}&count=30&setlang=en",
+    "seznam": "https://search.seznam.cz/?q={q}",
+    "quark": "https://quark.sm.cn/s?q={q}",
+    "daum": "https://search.daum.net/search?w=tot&q={q}",
+    "naver": "https://search.naver.com/search.naver?query={q}",
+    "marginalia": "https://search.marginalia.nu/search?query={q}",
+    "duckduckgo": "https://html.duckduckgo.com/html/?q={q}",
+    "brave": "https://search.brave.com/search?q={q}&source=web",
+    "mojeek": "https://www.mojeek.com/search?q={q}",
+    "google": "https://www.google.com/search?q={q}&num=20&hl=en&gbv=1",
+}
+
+WEB_SITES = tuple("""
+coursera.org edx.org udemy.com udacity.com futurelearn.com khanacademy.org skillshare.com
+pluralsight.com datacamp.com codecademy.com freecodecamp.org brilliant.org masterclass.com
+alison.com open.edu openlearn.open.ac.uk saylor.org study.com coursehero.com chegg.com
+class-central.com mooc.org mooc-list.com my-mooc.com coursetalk.org coursebuffet.com nptel.ac.in
+swayam.gov.in swayamprabha.gov.in mit.edu ocw.mit.edu oyc.yale.edu yale.edu harvard.edu
+cs50.harvard.edu online-learning.harvard.edu extension.harvard.edu stanford.edu
+online.stanford.edu cs.stanford.edu berkeley.edu ocw.berkeley.edu princeton.edu
+online.princeton.edu caltech.edu cmu.edu cs.cmu.edu omscs.gatech.edu gatech.edu umich.edu
+open.umich.edu uw.edu washington.edu ox.ac.uk open.ox.ac.uk cam.ac.uk imperial.ac.uk ucl.ac.uk
+ed.ac.uk manchester.ac.uk kcl.ac.uk sheffield.ac.uk nottingham.ac.uk leeds.ac.uk bristol.ac.uk
+warwick.ac.uk durham.ac.uk exeter.ac.uk southampton.ac.uk york.ac.uk sussex.ac.uk bath.ac.uk
+lse.ac.uk mcgill.ca utoronto.ca ubc.ca uwaterloo.ca alberta.ca queensu.ca ucalgary.ca dal.ca
+concordia.ca polytechnique.edu ethz.ch epfl.ch tum.de tu-berlin.de lmu.de uni-heidelberg.de
+rwth-aachen.de kit.edu tu-darmstadt.de uni-freiburg.de uni-goettingen.de uni-koeln.de
+fu-berlin.de tu-dresden.de sorbonne-universite.fr psl.eu polytechnique.fr ens.fr inria.fr
+cnrs.fr univ-paris.fr unistra.fr univ-lyon.fr univ-grenoble.fr univ-lille.fr univ-rennes.fr
+unicamp.br usp.br ufrj.br unb.br ufmg.br ufsc.br tsinghua.edu.cn pku.edu.cn zju.edu.cn
+fudan.edu.cn sjtu.edu.cn ustc.edu.cn nju.edu.cn wuhan.edu.cn hit.edu.cn xjtu.edu.cn cuhk.edu.hk
+hku.hk hkust.edu.hk ntu.edu.sg nus.edu.sg smu.edu.sg u-tokyo.ac.jp kyoto-u.ac.jp osaka-u.ac.jp
+tohoku.ac.jp keio.jp waseda.jp kaist.ac.kr snu.ac.kr yonsei.ac.kr korea.ac.kr postech.ac.kr
+iitm.ac.in iitb.ac.in iitd.ac.in iitk.ac.in iisc.ac.in iiit.ac.in youtube.com vimeo.com
+dailymotion.com twitch.tv bilibili.com nicovideo.jp rumble.com odysee.com bitchute.com
+peertube.tv framatube.org archive.org streamable.com veoh.com metacafe.com vk.com ok.ru
+rutube.ru youku.com tudou.com iqiyi.com letv.com weibo.com douyin.com crunchyroll.com
+funimation.com hidive.com vrv.co anime-planet.com myanimelist.net anilist.co kitsu.app
+wakanim.tv animelab.com hulu.com netflix.com primevideo.com disneyplus.com shahid.net
+starzplay.com osn.com weyyak.com shabakaty.com shabakaty.tv arib.com ted.com ed.ted.com
+bigthink.com videolectures.net academicearth.org learners.tv c-span.org podcasts.apple.com
+soundcloud.com spotify.com audible.com librivox.org github.com gitlab.com bitbucket.org
+sourceforge.net gitee.com codeberg.org stackoverflow.com stackexchange.com serverfault.com
+superuser.com askubuntu.com dev.to medium.com hashnode.dev substack.com blogspot.com
+wordpress.com w3schools.com geeksforgeeks.org tutorialspoint.com javatpoint.com programiz.com
+exercism.org leetcode.com hackerrank.com codewars.com kaggle.com topcoder.com codeforces.com
+huggingface.co tensorflow.org pytorch.org scikit-learn.org python.org docs.python.org
+realpython.com pythonprogramming.net sentdex.com nodejs.org reactjs.org react.dev angular.io
+vuejs.org svelte.dev nextjs.org djangoproject.com flask.palletsprojects.com spring.io
+baeldung.com mkyong.com digitalocean.com devopsschool.com learn.microsoft.com docs.microsoft.com
+developer.mozilla.org web.dev css-tricks.com smashingmagazine.com learncpp.com cplusplus.com
+cppreference.com learnopengl.com opengl-tutorial.org lazyfoo.net sfml-dev.org raylib.com
+gamedev.net gamedevelopment.tutsplus.com slideshare.net scribd.com academia.edu researchgate.net
+semanticscholar.org arxiv.org citeseerx.ist.psu.edu core.ac.uk doaj.org oapen.org doabooks.org
+gutenberg.org standardebooks.org manybooks.net feedbooks.com openlibrary.org wikibooks.org
+wikiversity.org wikipedia.org wikisource.org wikimedia.org pdfdrive.com pdfcoffee.com ebooks.com
+bookboon.com free-ebooks.net duolingo.com memrise.com busuu.com babbel.com italki.com
+lingoda.com drawabox.com ctrlpaint.com proko.com schoolofmotion.com videocopilot.net
+greyscalegorilla.com autodesk.com docs.autodesk.com unity.com learn.unity.com unrealengine.com
+dev.epicgames.com godotengine.org docs.godotengine.org blender.org code.org csunplugged.org
+raspberrypi.org projects.raspberrypi.org arduino.cc docs.arduino.cc espressif.com
+docs.espressif.com st.com ti.com analog.com allaboutcircuits.com electronics-tutorials.ws
+circuitdigest.com sparkfun.com learn.sparkfun.com adafruit.com learn.adafruit.com
+instructables.com hackaday.com hackster.io oercommons.org merlot.org openstax.org cnx.org
+openculture.com freemusicarchive.org jamendo.com incompetech.com ccmixter.org pixabay.com
+pexels.com unsplash.com nasa.gov science.nasa.gov esa.int jaxa.jp noaa.gov usgs.gov cdc.gov
+who.int si.edu britannica.com nationalgeographic.com teamtreehouse.com onemonth.com egghead.io
+frontendmasters.com wesbos.com javascript30.com sitepoint.com tympanus.net tutsplus.com
+envato.com bitdegree.org edureka.co simplilearn.com greatlearning.in upgrad.com intellipaat.com
+knowledgehut.com studytonight.com overiq.com beginnersbook.com w3resource.com codeforwin.org
+sanfoundry.com includehelp.com hackerearth.com interviewbit.com algoexpert.io educative.io
+designgurus.io neetcode.io jenkov.com devdocs.io developers.google.com cloud.google.com
+docs.aws.amazon.com aws.amazon.com docs.linode.com linode.com docs.vultr.com vultr.com
+devcenter.heroku.com heroku.com render.com docs.render.com vercel.com docs.netlify.com
+netlify.com developers.cloudflare.com cloudflare.com kubernetes.io docs.docker.com docker.com
+linux.org linux.com tldp.org ubuntu.com documentation.ubuntu.com debian.org archlinux.org
+wiki.archlinux.org fedoraproject.org docs.fedoraproject.org access.redhat.com redhat.com
+docs.kernel.org kernel.org git-scm.com gitbook.com docs.postgresql.org postgresql.org
+dev.mysql.com mysql.com sqlite.org mongodb.com docs.mongodb.com redis.io docs.redis.io
+elastic.co apache.org spark.apache.org hadoop.apache.org kafka.apache.org flink.apache.org
+docs.nginx.com nginx.org caddyserver.com haproxy.org docs.grafana.com grafana.com prometheus.io
+opentelemetry.io terraform.io developer.hashicorp.com docs.ansible.com ansible.com jenkins.io
+circleci.com travis-ci.com helm.sh istio.io linkerd.io envoyproxy.io argoproj.io
+""".split())
+
+_WEB_GUARDS: Dict[str, SourceGuard] = {}
+WEB_ENGINE_HOSTS = {
+    "bing.com", "www.bing.com", "duckduckgo.com", "brave.com", "search.brave.com",
+    "mojeek.com", "marginalia.nu", "search.marginalia.nu", "naver.com",
+    "search.naver.com", "daum.net", "search.daum.net", "google.com", "www.google.com",
+    "seznam.cz", "search.seznam.cz", "sm.cn", "quark.sm.cn",
+}
+WEB_NAV_HOSTS = WEB_ENGINE_HOSTS | {
+    "pstatic.net", "kakao.com", "googleapis.com", "gstatic.com", "microsoft.com",
+    "microsofttranslator.com", "w3.org", "schema.org",
+}
+
+MEDIA_EXTS = {
+    "video": {"mp4", "m3u8", "webm", "mkv", "mov", "avi", "flv", "ts", "m4v"},
+    "audio": {"mp3", "m4a", "flac", "wav", "ogg", "aac", "opus"},
+    "zip": {"zip", "rar", "7z", "tar", "gz", "bz2", "xz"},
+    "book": {"pdf", "epub", "mobi", "djvu", "azw3", "txt"},
+}
+MEDIA_EXT_RE = re.compile(
+    r"\.(mp4|m3u8|webm|mkv|mov|avi|flv|m4v|mp3|m4a|flac|wav|ogg|aac|zip|rar|7z|tar|gz|tgz|"
+    r"pdf|epub|mobi|djvu)\b",
+    re.I,
+)
+NAV_BASE_DOMAINS = {
+    "naver.com", "naver.net", "pstatic.net", "daum.net", "daumcdn.net", "kakao.com",
+    "kakaocdn.net", "google.com", "googleapis.com", "gstatic.com", "googlesyndication.com",
+    "doubleclick.net", "microsoft.com", "microsofttranslator.com", "bing.com",
+    "duckduckgo.com", "brave.com", "mojeek.com", "marginalia.nu", "marginalia-search.com",
+    "seznam.cz", "szn.cz", "o-seznam.cz", "firmy.cz", "mapy.cz", "sreality.cz", "seznamzpravy.cz",
+    "sm.cn", "quark.cn", "ucweb.com", "uc.cn", "alicdn.com", "taobao.com", "tmall.com",
+    "alipayobjects.com",
+    "w3.org", "schema.org",
+}
+BLOCK_MARKERS = (
+    "captcha", "verify you are human", "verification", "are you a robot",
+    "just a moment", "checking your browser", "challenge-platform", "challenge-form",
+    "anomaly", "anubis_challenge", "security check", "access denied", "rate limit",
+    "barraged by queries", "wait for a moment",
+)
+
+
+def _is_nav_host(host: str) -> bool:
+    host = (host or "").lower().lstrip(".")
+    if host in WEB_NAV_HOSTS:
+        return True
+    for base in NAV_BASE_DOMAINS:
+        if host == base or host.endswith("." + base):
+            return True
+    return False
+
+
+def _web_guard(name: str) -> SourceGuard:
+    guard = _WEB_GUARDS.get(name)
+    if guard is None:
+        guard = SourceGuard(min_interval=0.30, fail_threshold=4)
+        _WEB_GUARDS[name] = guard
+    return guard
+
+
+def _is_public_http_url(url: str) -> bool:
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return False
+    host = parts.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith(".local"):
+        return False
+    if re.fullmatch(r"(?:10|127)\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|169\.254\.\d+\.\d+|"
+                    r"172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+", host):
+        return False
+    return True
+
+
+def _web_request(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 14,
+    method: str = "GET",
+    max_bytes: int = 4_000_000,
+    referer: Optional[str] = None,
+) -> Tuple[int, str, Dict[str, str], bytes]:
+    if not _is_public_http_url(url):
+        raise SourceError("blocked URL")
+    h = {
+        "User-Agent": BASE_HEADERS["User-Agent"],
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,ar;q=0.7",
+        "Accept-Encoding": "identity",
+    }
+    if referer:
+        h["Referer"] = referer
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, headers=h, method=method)
+    with urllib.request.build_opener().open(req, timeout=timeout) as resp:
+        final = resp.geturl()
+        if not _is_public_http_url(final):
+            raise SourceError("unsafe redirect target")
+        status = getattr(resp, "status", 200)
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        data = b"" if method == "HEAD" else resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            data = data[:max_bytes]
+        return status, final, resp_headers, data
+
+
+def _web_cached(url: str, use_cache: bool, timeout: int = 14) -> Tuple[int, str, Dict[str, str], bytes]:
+    key = "web:" + url
+    if use_cache:
+        cached = _HTTP_CACHE.get(key)
+        if isinstance(cached, tuple) and len(cached) == 4:
+            return cached
+    result = _web_request(url, timeout=timeout)
+    if use_cache:
+        _HTTP_CACHE.set(key, result)  # type: ignore[arg-type]
+    return result
+
+
+def _strip_html(fragment: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", fragment or "")
+    text = html_lib.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _decode_bing_url(href: str) -> str:
+    href = html_lib.unescape(href or "")
+    m = re.search(r"[?&]u=a1([^&]+)", href)
+    if m:
+        blob = m.group(1)
+        blob += "=" * (-len(blob) % 4)
+        try:
+            decoded = base64.urlsafe_b64decode(blob).decode("utf-8", "replace")
+            if decoded.startswith(("http://", "https://")):
+                return decoded
+        except Exception:
+            pass
+    return href
+
+
+def _decode_ddg_url(href: str) -> str:
+    href = html_lib.unescape(href or "")
+    parsed = urllib.parse.urlsplit(href)
+    if "duckduckgo.com" in (parsed.hostname or ""):
+        params = urllib.parse.parse_qs(parsed.query)
+        if params.get("uddg"):
+            return params["uddg"][0]
+    return href
+
+
+def _clean_result_url(href: str, base: str, engine: str) -> Optional[str]:
+    href = html_lib.unescape(href or "").strip()
+    if not href or href.startswith(("javascript:", "mailto:", "#", "data:")):
+        return None
+    if engine == "bing":
+        href = _decode_bing_url(href)
+    elif engine == "duckduckgo":
+        href = _decode_ddg_url(href)
+    url = urllib.parse.urljoin(base, href)
+    if not _is_public_http_url(url):
+        return None
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if _is_nav_host(host):
+        return None
+    return url
+
+
+def _parse_bing(html: str, base: str, engine: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for block in re.findall(r'<li class="b_algo".*?</li>', html, re.S):
+        m = re.search(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not m:
+            continue
+        url = _clean_result_url(m.group(1), base, engine)
+        if not url:
+            continue
+        title = _strip_html(m.group(2))
+        sm = re.search(r"<p[^>]*>(.*?)</p>", block, re.S)
+        out.append({"url": url, "title": title, "snippet": _strip_html(sm.group(1)) if sm else "", "engine": engine})
+    return out
+
+
+def _parse_ddg(html: str, base: str, engine: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for m in re.finditer(r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html, re.S):
+        url = _clean_result_url(m.group(1), base, engine)
+        if not url:
+            continue
+        out.append({"url": url, "title": _strip_html(m.group(2)), "snippet": "", "engine": engine})
+    return out
+
+
+def _parse_generic(html: str, base: str, engine: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for m in re.finditer(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html, re.S | re.I):
+        url = _clean_result_url(m.group(1), base, engine)
+        if not url or url in seen:
+            continue
+        title = _strip_html(m.group(2))
+        if len(title) < 3:
+            parts = urllib.parse.urlsplit(url)
+            title = (parts.hostname or "") + parts.path
+        seen.add(url)
+        out.append({"url": url, "title": title[:300], "snippet": "", "engine": engine})
+        if len(out) >= 40:
+            break
+    return out
+
+
+ENGINE_PARSERS = {
+    "bing": _parse_bing,
+    "duckduckgo": _parse_ddg,
+}
+
+
+def _is_blocked_page(text: str) -> bool:
+    low = text.lower()[:250_000]
+    tm = re.search(r"<title[^>]*>(.*?)</title>", low, re.S)
+    title = tm.group(1) if tm else ""
+    if any(marker in title for marker in ("captcha", "verification", "just a moment", "security check")):
+        return True
+    if "anomaly.js" in low or "challenge-platform" in low:
+        return True
+    if len(low) < 80_000 and any(marker in low for marker in BLOCK_MARKERS):
+        return True
+    return False
+
+
+def engine_search(engine: str, query: str, use_cache: bool = True) -> List[Dict[str, Any]]:
+    template = SEARCH_ENGINES.get(engine)
+    if not template:
+        raise SourceError(f"unknown engine: {engine}")
+    guard = _web_guard(engine)
+    if guard.is_open():
+        raise SourceError(f"{engine}: circuit open")
+    guard.acquire_slot()
+    url = template.format(q=urllib.parse.quote_plus(query))
+    try:
+        _status, final, _headers, data = _web_cached(url, use_cache, timeout=14)
+        text = data.decode("utf-8", "replace")
+        if _is_blocked_page(text):
+            raise SourceError(f"{engine}: blocked or challenge page")
+        parser = ENGINE_PARSERS.get(engine, _parse_generic)
+        items = parser(text, final, engine)
+        if not items and engine == "marginalia":
+            alt = "https://old-search.marginalia.nu/search?query=" + urllib.parse.quote_plus(query)
+            _s, alt_final, _h, alt_data = _web_cached(alt, use_cache, timeout=14)
+            alt_text = alt_data.decode("utf-8", "replace")
+            manual = re.search(r'href="(/search\?query=[^"]+)"', alt_text)
+            if manual:
+                time.sleep(2.2)
+                retry_url = urllib.parse.urljoin(alt_final, html_lib.unescape(manual.group(1)))
+                _s2, retry_final, _h2, retry_data = _web_cached(retry_url, False, timeout=14)
+                alt_text = retry_data.decode("utf-8", "replace")
+                alt_final = retry_final
+            if not _is_blocked_page(alt_text):
+                items = _parse_generic(alt_text, alt_final, engine)
+        guard.record_success()
+        return items
+    except Exception as exc:
+        if guard.record_failure():
+            log(f"{engine}: circuit opened after repeated failures")
+        if isinstance(exc, SourceError):
+            raise
+        raise SourceError(f"{engine}: {exc}") from exc
+
+
+def _dedupe_results(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen: Set[str] = set()
+    out: List[Dict[str, Any]] = []
+    for item in items:
+        raw = str(item.get("url") or "")
+        if not raw:
+            continue
+        parts = urllib.parse.urlsplit(raw)
+        key = parts.scheme + "://" + (parts.hostname or "").lower() + parts.path.rstrip("/")
+        if parts.query:
+            key += "?" + parts.query
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def run_web_engines(
+    query: str,
+    engines: Sequence[str],
+    use_cache: bool,
+    workers: int,
+) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    results: List[Dict[str, Any]] = []
+    ok: List[str] = []
+    failed: List[str] = []
+
+    def work(name: str) -> Tuple[str, List[Dict[str, Any]]]:
+        return name, engine_search(name, query, use_cache)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(engines), max(2, workers))) as pool:
+        futures = {pool.submit(work, name): name for name in engines}
+        for fut in concurrent.futures.as_completed(futures):
+            name = futures[fut]
+            try:
+                _, items = fut.result()
+                ok.append(name)
+                for item in items:
+                    item["matched_queries"] = [query]
+                results.extend(items)
+            except Exception as exc:
+                failed.append(name)
+                if DEBUG:
+                    log(f"engine {name}: {exc}")
+    results.sort(key=lambda r: r["engine"])
+    return _dedupe_results(results), ok, failed
+
+
+def analyze_intent(query: str) -> Dict[str, Any]:
+    raw = query.strip()
+    low = raw.lower()
+    mapped = low
+    media_map = {
+        "انمي": "anime", "أنمي": "anime", "انيمي": "anime", "فيلم": "movie", "أفلام": "movies",
+        "افلام": "movies", "مسلسل": "series", "مسلسلات": "series", "حلقة": "episode",
+        "حلقات": "episodes", "فيديو": "video", "فيديوهات": "videos", "كورس": "course",
+        "كورسات": "courses", "دورة": "course", "دورات": "courses", "كتاب": "book",
+        "كتب": "books", "برنامج": "software", "تطبيق": "app", "العاب": "game", "لعبة": "game",
+    }
+    for ar, en in sorted(media_map.items(), key=lambda pair: -len(pair[0])):
+        mapped = re.sub(r"(?<!\w)" + re.escape(ar) + r"(?!\w)", en, mapped)
+    for ar, en in sorted(AR_TERMS.items(), key=lambda pair: -len(pair[0])):
+        mapped = re.sub(r"(?<!\w)" + re.escape(ar) + r"(?!\w)", en, mapped)
+    kind = "any"
+    rules = (
+        ("video", ("video", "movie", "film", "anime", "episode", "series", "فيلم", "فيديو",
+                   "انمي", "أنمي", "حلقة", "مسلسل", "مشاهدة", "كارتون", "كرتون")),
+        ("course", ("course", "tutorial", "class", "bootcamp", "udemy", "coursera",
+                    "دورة", "كورس", "شرح", "تعلم")),
+        ("book", ("book", "pdf", "ebook", "novel", "كتاب", "رواية", "مذكرة")),
+        ("software", ("software", "program", "app", "tool", "برنامج", "تطبيق", "لعبة", "game")),
+    )
+    for k, cues in rules:
+        if any(c in low or c in mapped for c in cues):
+            kind = k
+            break
+    wants_download = bool(re.search(r"download|تحميل|تنزيل|save|سيف|حمل", low))
+    terms: List[str] = []
+    for token in tokenize(mapped):
+        if token in STOPWORDS or token in NOISE or len(token) < 2:
+            continue
+        if token not in terms:
+            terms.append(token)
+    if not terms:
+        for token in tokenize(low):
+            if len(token) >= 2 and token not in terms:
+                terms.append(token)
+    terms = terms[:8]
+    variants: Dict[str, Set[str]] = {}
+    for term in terms:
+        variants[term] = {term} | set(TECH_SYNONYMS.get(term, ()))
+    words = tokenize(mapped)
+    phrase = " ".join(words) if 1 <= len(words) <= 6 else " ".join(terms)
+    return {
+        "query": raw,
+        "mapped": mapped,
+        "kind": kind,
+        "terms": terms,
+        "variants": variants,
+        "phrase": phrase,
+        "wants_download": wants_download,
+    }
+
+
+def web_match_score(intent: Dict[str, Any], item: Dict[str, Any]) -> float:
+    blob = " ".join((
+        str(item.get("title") or ""),
+        str(item.get("snippet") or ""),
+        urllib.parse.unquote(str(item.get("url") or "")),
+    )).lower()
+    tokens = set(tokenize(blob))
+    terms = intent["terms"]
+    if not terms:
+        return 0.0
+    hits = 0
+    for term in terms:
+        variants = intent["variants"].get(term, {term})
+        if any(v and (v in tokens or v in blob) for v in variants):
+            hits += 1
+    coverage = hits / len(terms)
+    score = coverage * 70.0
+    phrase = intent.get("phrase") or ""
+    if phrase and phrase in blob:
+        score += 18.0
+    kind = intent.get("kind") or "any"
+    if kind == "video" and re.search(r"\.(?:mp4|mkv|m3u8|webm)|video|episode|series|anime|film", blob):
+        score += 8.0
+    elif kind == "course" and re.search(r"course|tutorial|lesson|class|bootcamp|udemy|lecture", blob):
+        score += 8.0
+    elif kind == "book" and re.search(r"\.pdf|ebook|book|epub|pdf", blob):
+        score += 8.0
+    if intent.get("wants_download") and re.search(r"download|\.(?:mp4|zip|pdf|mkv|rar)|تحميل|تنزيل", blob):
+        score += 6.0
+    return round(min(100.0, score), 2)
+
+
+def _host_matches(url: str, domain: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    dom = domain.lower().lstrip(".")
+    if dom.startswith("www."):
+        dom = dom[4:]
+    return host == dom or host.endswith("." + dom)
+
+
+def _media_kind_from_url(url: str) -> str:
+    path = urllib.parse.urlsplit(url).path.lower()
+    ext = path.rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
+    for kind, exts in MEDIA_EXTS.items():
+        if ext in exts:
+            return kind
+    return ""
+
+
+def _media_kind_from_headers(headers: Dict[str, str]) -> str:
+    ctype = headers.get("content-type", "").lower()
+    disp = headers.get("content-disposition", "").lower()
+    name = ""
+    m = re.search(r'filename\*?=(?:utf-8\'\')?"?([^";]+)', disp)
+    if m:
+        name = m.group(1).lower()
+    if "video/" in ctype or name.endswith(tuple("." + e for e in MEDIA_EXTS["video"])):
+        return "video"
+    if "audio/" in ctype or name.endswith(tuple("." + e for e in MEDIA_EXTS["audio"])):
+        return "audio"
+    if ctype.startswith("application/zip") or ctype.startswith("application/x-rar") or \
+            ctype.startswith("application/x-7z") or name.endswith(tuple("." + e for e in MEDIA_EXTS["zip"])):
+        return "zip"
+    if ctype.startswith("application/pdf") or ctype.startswith("application/epub") or \
+            name.endswith(tuple("." + e for e in MEDIA_EXTS["book"])):
+        return "book"
+    if ctype.startswith("application/octet-stream") and _media_kind_from_url(name or ""):
+        return _media_kind_from_url(name)
+    return ""
+
+
+def extract_media_links(text: str, base: str) -> List[str]:
+    decoded = html_lib.unescape(html_lib.unescape(text or ""))
+    decoded = decoded.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/")
+    decoded = decoded.replace("\\u0026", "&").replace("&amp;", "&")
+    candidates: List[str] = []
+    for m in re.finditer(
+        r'(?:href|src|data-src|data-url|data-file|data-video|data-mp4|data-hls|content|'
+        r'data-download|data-source)\s*=\s*["\']([^"\']+)["\']',
+        decoded, re.I,
+    ):
+        candidates.append(m.group(1))
+    for m in re.finditer(r'https?://[^\s"\'<>\\]+', decoded):
+        candidates.append(m.group(0))
+    for m in re.finditer(r'atob\s*\(\s*["\']([A-Za-z0-9+/=_\-]{16,})["\']\s*\)', decoded):
+        blob = m.group(1) + "=" * (-len(m.group(1)) % 4)
+        try:
+            decoded_b64 = base64.b64decode(blob).decode("utf-8", "replace")
+            candidates.append(decoded_b64)
+        except Exception:
+            pass
+    out: List[str] = []
+    for cand in candidates:
+        cand = cand.strip().strip("'\"")
+        if not cand or cand.startswith(("data:", "javascript:", "mailto:", "#", "blob:")):
+            continue
+        if cand.startswith("//"):
+            cand = "https:" + cand
+        url = urllib.parse.urljoin(base, cand)
+        if not _is_public_http_url(url):
+            continue
+        if MEDIA_EXT_RE.search(url) and url not in out:
+            out.append(url)
+    return out
+
+
+def _extract_redirect_target(text: str, base: str) -> Optional[str]:
+    decoded = html_lib.unescape(text or "")
+    patterns = (
+        r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\'][^"\']*url=([^"\';\s>]+)',
+        r'(?:window\.)?location(?:\.href)?\s*=\s*["\']([^"\']+)["\']',
+        r'location\.replace\(\s*["\']([^"\']+)["\']\s*\)',
+    )
+    for pat in patterns:
+        m = re.search(pat, decoded, re.I)
+        if m:
+            target = urllib.parse.urljoin(base, html_lib.unescape(m.group(1)))
+            if target != base and _is_public_http_url(target):
+                return target
+    for m in re.finditer(r'atob\s*\(\s*["\']([A-Za-z0-9+/=_\-]{16,})["\']\s*\)', decoded):
+        blob = m.group(1) + "=" * (-len(m.group(1)) % 4)
+        try:
+            value = base64.b64decode(blob).decode("utf-8", "replace").strip()
+        except Exception:
+            continue
+        if value.startswith(("http://", "https://")) and _is_public_http_url(value):
+            return value
+    return None
+
+
+def _probe_direct(url: str, referer: Optional[str]) -> Dict[str, Any]:
+    info: Dict[str, Any] = {
+        "url": url, "final_url": url, "downloadable": False, "kind": _media_kind_from_url(url) or "file",
+        "size": 0, "ext": "", "note": "",
+    }
+    try:
+        status, final, headers, _data = _web_request(
+            url, referer=referer, timeout=12, max_bytes=4096,
+            headers={"Accept": "*/*", "Range": "bytes=0-4095"},
+        )
+    except urllib.error.HTTPError as exc:
+        info["note"] = f"HTTP {exc.code}"
+        return info
+    except Exception as exc:
+        info["note"] = str(exc)[:120]
+        return info
+    ctype = headers.get("content-type", "").lower()
+    kind = _media_kind_from_headers(headers) or _media_kind_from_url(final) or _media_kind_from_url(url)
+    size = 0
+    cr = headers.get("content-range", "")
+    m = re.search(r"/(\d+)$", cr)
+    if m:
+        size = safe_to_int(m.group(1))
+    elif status == 200:
+        size = safe_to_int(headers.get("content-length"))
+    direct_type = ctype.startswith(("video/", "audio/")) or ctype.startswith((
+        "application/zip", "application/pdf", "application/epub", "application/x-rar",
+        "application/x-7z", "application/octet-stream", "application/x-tar", "application/gzip",
+    ))
+    if direct_type and kind and not ctype.startswith("text/html"):
+        info.update(downloadable=True, kind=kind, size=size, final_url=final,
+                    note="direct", ext=(urllib.parse.urlsplit(final).path.rsplit(".", 1)[-1].lower()
+                                        if "." in urllib.parse.urlsplit(final).path else ""))
+    return info
+
+
+def probe_downloadable(url: str, referer: Optional[str] = None, depth: int = 0) -> Dict[str, Any]:
+    info: Dict[str, Any] = {
+        "url": url, "final_url": url, "downloadable": False, "kind": _media_kind_from_url(url) or "file",
+        "size": 0, "media_urls": [], "protected": False, "resolved": "none", "note": "", "status": 0,
+    }
+    if not _is_public_http_url(url):
+        info["note"] = "blocked-url"
+        return info
+    try:
+        status, final, headers, data = _web_request(
+            url, referer=referer, timeout=12, max_bytes=160_000,
+            headers={"Accept": "*/*", "Range": "bytes=0-159999"},
+        )
+    except urllib.error.HTTPError as exc:
+        info["status"] = exc.code
+        info["note"] = f"HTTP {exc.code}"
+        if exc.code in (401, 403):
+            info["protected"] = True
+        return info
+    except Exception as exc:
+        info["note"] = str(exc)[:120]
+        return info
+    info["status"] = status
+    info["final_url"] = final
+    ctype = headers.get("content-type", "").lower()
+    kind = _media_kind_from_headers(headers) or _media_kind_from_url(final)
+    size = 0
+    cr = headers.get("content-range", "")
+    m = re.search(r"/(\d+)$", cr)
+    if m:
+        size = safe_to_int(m.group(1))
+    elif status == 200:
+        size = safe_to_int(headers.get("content-length"))
+    direct_type = ctype.startswith(("video/", "audio/")) or ctype.startswith((
+        "application/zip", "application/pdf", "application/epub", "application/x-rar",
+        "application/x-7z", "application/octet-stream", "application/gzip",
+    ))
+    if direct_type and kind:
+        info.update(downloadable=True, kind=kind or "file", size=size, media_urls=[final],
+                    resolved="direct", note="direct")
+        return info
+    if not ctype.startswith(("text/", "application/xhtml")):
+        info["note"] = f"non-html ({ctype[:40]})"
+        return info
+    text = data.decode("utf-8", "replace")
+    if re.search(r'type=["\']password["\']|name=["\']password["\']|'
+                 r'sign in to continue|تسجيل الدخول للمتابعة', text, re.I):
+        info["protected"] = True
+        info["note"] = "login-required"
+        return info
+    if depth < 2:
+        target = _extract_redirect_target(text, final)
+        if target:
+            sub = probe_downloadable(target, referer=final, depth=depth + 1)
+            if sub.get("downloadable"):
+                sub["resolved"] = "weak-redirect"
+                return sub
+    links = extract_media_links(text, final)
+    if links:
+        info["media_urls"] = links[:5]
+        for link in links[:3]:
+            probe = _probe_direct(link, referer=final)
+            if probe.get("downloadable"):
+                info.update(downloadable=True, kind=probe["kind"], size=probe.get("size", 0),
+                            media_urls=[link], resolved="weak-extracted",
+                            note="link extracted from public page")
+                return info
+        info["note"] = "media links found but not verified"
+    else:
+        info["note"] = "no media links"
+    return info
+
+
+def sweep_sites(
+    query: str,
+    engines: Sequence[str],
+    healthy: Sequence[str],
+    use_cache: bool,
+    workers: int,
+    max_sites: int,
+) -> Tuple[Dict[str, List[Dict[str, Any]]], int]:
+    sites = WEB_SITES[: max(0, min(max_sites, len(WEB_SITES)))]
+    out: Dict[str, List[Dict[str, Any]]] = {site: [] for site in sites}
+    pool_engines = list(healthy) or list(engines)
+
+    def work(pos: int, domain: str) -> Tuple[str, List[Dict[str, Any]], Optional[str]]:
+        tries = min(4, len(pool_engines))
+        for offset in range(tries):
+            engine = pool_engines[(pos + offset) % len(pool_engines)]
+            try:
+                items = engine_search(engine, f"site:{domain} {query}", use_cache)
+            except Exception:
+                continue
+            on_site = [it for it in items if _host_matches(it.get("url", ""), domain)]
+            if on_site:
+                for it in on_site:
+                    it["forced_match"] = True
+                    it["site_restricted"] = True
+                    it.setdefault("matched_queries", []).append(f"site:{domain} {query}")
+                return domain, on_site, engine
+        return domain, [], None
+
+    checked = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, workers)) as pool:
+        futures = {pool.submit(work, i, domain): domain for i, domain in enumerate(sites)}
+        for fut in concurrent.futures.as_completed(futures):
+            checked += 1
+            try:
+                domain, items, _engine = fut.result()
+            except Exception:
+                continue
+            if items:
+                out[domain].extend(items)
+    return out, checked
+
+
+def web_research(
+    query: str,
+    args: Any,
+    workers: int,
+    use_cache: bool,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    intent = analyze_intent(query)
+    search_query = intent.get("phrase") or query
+    if intent.get("mapped") and intent["mapped"].strip() != query.strip().lower():
+        search_query = " ".join(intent.get("terms") or []) or search_query
+    search_query = search_query.strip() or query
+    requested = [e.strip().lower() for e in (getattr(args, "engines", "") or "").split(",") if e.strip()]
+    engines = [e for e in requested if e in SEARCH_ENGINES] or list(SEARCH_ENGINES)
+    base_results, ok_engines, failed_engines = run_web_engines(
+        search_query, engines, use_cache, max(4, workers)
+    )
+    max_sites = getattr(args, "sites", None)
+    if max_sites is None or max_sites <= 0:
+        max_sites = len(WEB_SITES)
+    else:
+        max_sites = max(1, min(max_sites, len(WEB_SITES)))
+    healthy_with_hits = [e for e in ok_engines if any(it.get("engine") == e for it in base_results)]
+    site_results, sites_checked = sweep_sites(
+        search_query, engines, healthy_with_hits or ok_engines, use_cache, max(4, workers * 2), max_sites
+    )
+
+    merged = list(base_results)
+    for items in site_results.values():
+        merged.extend(items)
+    merged = _dedupe_results(merged)
+
+    matched: List[Dict[str, Any]] = []
+    for item in merged:
+        score = web_match_score(intent, item)
+        if item.get("forced_match"):
+            score = max(score, 55.0)
+        if score >= 25.0:
+            item["_web_score"] = score
+            matched.append(item)
+    matched.sort(key=lambda r: r.get("_web_score", 0.0), reverse=True)
+
+    by_site: Dict[str, List[Dict[str, Any]]] = {}
+    for item in merged:
+        domain = (urllib.parse.urlsplit(item.get("url", "")).hostname or "").lower().lstrip("www.")
+        if domain:
+            by_site.setdefault(domain, []).append(item)
+
+    sites_indexed = sum(1 for items in site_results.values() if items)
+    probe_limit = max(1, min(2000, int(getattr(args, "probe_limit", 240) or 240)))
+    probe_pool: List[Dict[str, Any]] = []
+    seen_probe: Set[str] = set()
+    for item in matched:
+        if item["url"] in seen_probe:
+            continue
+        seen_probe.add(item["url"])
+        probe_pool.append(item)
+        if len(probe_pool) >= probe_limit:
+            break
+
+    def probe_one(item: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        return item, probe_downloadable(item["url"], referer=item.get("url"))
+
+    probes: Dict[str, Dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(4, min(12, workers * 2))) as pool:
+        futures = [pool.submit(probe_one, item) for item in probe_pool]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                item, probe = fut.result()
+                probes[item["url"]] = probe
+            except Exception as exc:
+                if DEBUG:
+                    log(f"probe failed: {exc}")
+
+    rows: List[Dict[str, Any]] = []
+    for domain, items in by_site.items():
+        best_match = max((web_match_score(intent, it) for it in items), default=0.0)
+        downloadable = []
+        for it in items:
+            probe = probes.get(it["url"])
+            if probe and probe.get("downloadable"):
+                downloadable.append((it, probe))
+        indexed = bool(site_results.get(domain))
+        site_score = round(min(100.0, best_match * 0.55 + (32.0 if downloadable else 0.0)
+                               + (8.0 if indexed else 0.0) + min(10.0, 2.0 * len(items))), 2)
+        top_down = sorted(
+            downloadable,
+            key=lambda pair: (web_match_score(intent, pair[0]), pair[1].get("size", 0)),
+            reverse=True,
+        )
+        rows.append({
+            "domain": domain,
+            "score": site_score,
+            "indexed": indexed,
+            "matched_results": len(items),
+            "downloadable": bool(top_down),
+            "kind": top_down[0][1].get("kind") if top_down else "",
+            "size": top_down[0][1].get("size", 0) if top_down else 0,
+            "media_url": (top_down[0][1].get("media_urls") or [""])[0] if top_down else "",
+            "page": top_down[0][0].get("url", "") if top_down else (items[0].get("url", "") if items else ""),
+            "title": top_down[0][0].get("title", domain) if top_down else (items[0].get("title", domain) if items else domain),
+            "resolved": top_down[0][1].get("resolved", "") if top_down else "",
+        })
+
+    rows.sort(key=lambda r: (r["downloadable"], r["score"], r["matched_results"]), reverse=True)
+    want_sites = max(1, int(getattr(args, "top_sites", 25) or 25))
+    downloadable_rows = [r for r in rows if r["downloadable"]]
+    top_rows = downloadable_rows[:want_sites]
+
+    web_items: List[Dict[str, Any]] = []
+    for row in top_rows:
+        media_url = row["media_url"]
+        if not media_url:
+            continue
+        kind = row["kind"] or _media_kind_from_url(media_url) or "file"
+        label = f"{row['title'][:140]} [{row['domain']}]"
+        item = {
+            "name": label,
+            "page": row["page"],
+            "url": media_url,
+            "method": "web",
+            "format": kind,
+            "files": 1,
+            "free_verified": True,
+            "checked": "web-probe-" + (row["resolved"] or "direct"),
+            "alternatives": 0,
+            "first_file_size": row["size"],
+            "size": row["size"],
+            "seeders": 0,
+            "magnet": "",
+            "sources": [row["domain"]],
+            "source": row["domain"],
+            "matched_queries": [query],
+            "_urls": [media_url],
+            "_score": round(min(100.0, row["score"] + 15.0), 2),
+            "_breakdown": {
+                "coverage": round(min(100.0, row["score"]), 2),
+                "web": 20.0,
+                "verified": 15.0,
+            },
+            "_web": row,
+        }
+        web_items.append(item)
+
+    payload = {
+        "query": query,
+        "search_query": search_query,
+        "intent": {
+            "kind": intent["kind"],
+            "terms": intent["terms"],
+            "wants_download": intent["wants_download"],
+        },
+        "engines_requested": engines,
+        "engines_ok": sorted(ok_engines),
+        "engines_failed": sorted(failed_engines),
+        "sites_catalog": len(WEB_SITES),
+        "sites_checked": sites_checked,
+        "sites_indexed": sites_indexed,
+        "results_total": len(merged),
+        "results_matched": len(matched),
+        "results_probed": len(probes),
+        "sites_with_downloads": len(downloadable_rows),
+        "top_sites": top_rows[:want_sites],
+    }
+    return web_items, payload
+
+
+def render_web_summary(payload: Dict[str, Any]) -> None:
+    print()
+    print(
+        f"Web research: {len(payload.get('engines_ok', []))}/{len(payload.get('engines_requested', []))} "
+        f"engines responded | {payload.get('sites_checked', 0)}/{payload.get('sites_catalog', 0)} "
+        f"sites checked | {payload.get('sites_indexed', 0)} indexed | "
+        f"{payload.get('results_matched', 0)} matched | "
+        f"{payload.get('sites_with_downloads', 0)} downloadable sites"
+    )
+    failed = payload.get("engines_failed") or []
+    if failed:
+        print(f"  engines failed: {', '.join(failed)}")
+    rows = payload.get("top_sites") or []
+    if rows:
+        print(f"Top {len(rows)} downloadable sites:")
+        for i, row in enumerate(rows, 1):
+            print(
+                f"  {i:>2}. {row['domain']:<28} score={row['score']:>5.1f} "
+                f"kind={row['kind'] or '-':<5} size={fmt_size(row.get('size', 0)):<8} "
+                f"{row.get('media_url', '')[:90]}"
+            )
+    print()
+
+
+def download_web_item(item: Dict[str, Any]) -> int:
+    import tempfile
+    from pathlib import Path
+    urls = [u for u in (item.get("_urls") or [item.get("url")]) if u]
+    if not urls:
+        log("no downloadable URL for selection")
+        return 2
+    prefix = re.sub(r"[^A-Za-z0-9-]+", "-", str(item.get("source") or "site"))[:40]
+    folder = Path(tempfile.mkdtemp(dir=".", prefix="dn-web-" + prefix + "-"))
+    print(f"Output: {folder}")
+    failed = 0
+    for idx, url in enumerate(urls, 1):
+        ext = _media_kind_from_url(url) or ""
+        suffix = urllib.parse.urlsplit(url).path.rsplit(".", 1)[-1].lower()
+        if not re.fullmatch(r"[a-z0-9]{1,5}", suffix or ""):
+            suffix = {"video": "mp4", "audio": "mp3", "zip": "zip", "book": "pdf"}.get(item.get("format"), "bin")
+        dest = folder / f"{idx:03d}.{suffix}"
+        part = dest.with_name(dest.name + ".part")
+        try:
+            if suffix == "m3u8":
+                ffmpeg = shutil.which("ffmpeg")
+                if not ffmpeg:
+                    raise SourceError("m3u8 stream needs ffmpeg")
+                dest = dest.with_suffix(".mp4")
+                rc = subprocess.call([
+                    ffmpeg, "-y", "-loglevel", "error",
+                    "-headers", f"Referer: {item.get('page') or url}\r\n"
+                                f"User-Agent: {BASE_HEADERS['User-Agent']}\r\n",
+                    "-i", url, "-c", "copy", str(dest),
+                ])
+                if rc != 0:
+                    raise SourceError("ffmpeg failed")
+                log(f"{idx}/{len(urls)} saved {dest}")
+                continue
+            status, final, headers, _ = _web_request(
+                url, referer=item.get("page") or url, timeout=20, max_bytes=1, method="HEAD",
+                headers={"Accept": "*/*"},
+            )
+            total = safe_to_int(headers.get("content-length"))
+            with urllib.request.urlopen(
+                urllib.request.Request(url, headers={
+                    "User-Agent": BASE_HEADERS["User-Agent"],
+                    "Referer": item.get("page") or url,
+                    "Accept": "*/*",
+                }), timeout=60,
+            ) as resp:
+                written = 0
+                with part.open("wb") as out:
+                    while True:
+                        chunk = resp.read(1 << 18)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        written += len(chunk)
+                if total and written != total:
+                    raise SourceError(f"incomplete: {written}/{total}")
+            part.rename(dest)
+            log(f"{idx}/{len(urls)} saved {dest} ({fmt_size(dest.stat().st_size)})")
+        except Exception as exc:
+            failed += 1
+            log(f"{idx}/{len(urls)} failed: {exc}")
+    return 1 if failed else 0
+
+
+# --------------------------------------------------------------------------
+# Result scoring v2 (multi-signal relevance + consensus + spam penalties)
+# --------------------------------------------------------------------------
+
+def _ordered_subsequence_ratio(query_tokens: Sequence[str], title_tokens: Sequence[str]) -> float:
+    if not query_tokens or not title_tokens:
+        return 0.0
+    pos = 0
+    matched = 0
+    for qt in query_tokens:
+        q_stem = light_stem(qt)
+        for i in range(pos, len(title_tokens)):
+            if title_tokens[i] == qt or light_stem(title_tokens[i]) == q_stem:
+                pos = i + 1
+                matched += 1
+                break
+    return matched / len(query_tokens)
+
+
+def score_item_v2(
+    item: Dict[str, Any],
+    ctx: QueryContext,
+    sources_count: int = 1,
+    query_hits: int = 1,
+) -> Tuple[float, Dict[str, float]]:
+    name_raw = str(item.get("name") or "")
+    name_lower = name_raw.lower()
+    title_norm = canonical_key(name_raw)
+    title_tokens = tokenize(name_raw)
+    title_token_set = set(title_tokens)
+    title_stems = {light_stem(t) for t in title_tokens}
+
+    orig_core = ctx.core_tokens or ctx.tokens
+    total_w = sum(ctx.token_weights.get(t, 1.0) for t in orig_core) or 1.0
+    core_phrase = canonical_key(" ".join(orig_core))
+    cleaned_phrase = canonical_key(ctx.cleaned)
+
+    parts: Dict[str, float] = {}
+
+    if cleaned_phrase and cleaned_phrase in title_norm:
+        parts["exact"] = 24.0
+    elif core_phrase and len(orig_core) >= 2 and core_phrase in title_norm:
+        parts["exact"] = 20.0
+    else:
+        parts["exact"] = 0.0
+
+    cov_w = 0.0
+    for tok in orig_core:
+        wt = ctx.token_weights.get(tok, 1.0)
+        tl = tok.lower()
+        if tl in title_token_set or (any(ch in tl for ch in ("+", "#")) and tl in name_lower):
+            cov_w += wt
+        elif light_stem(tl) in title_stems:
+            cov_w += wt * 0.85
+        else:
+            syns = TECH_SYNONYMS.get(tl, ())
+            if any(
+                (syn in title_token_set if " " not in syn else syn in title_norm)
+                for syn in syns
+            ):
+                cov_w += wt * 0.60
+    parts["coverage"] = round(min(1.0, cov_w / total_w) * 28.0, 2)
+
+    parts["order"] = round(_ordered_subsequence_ratio(orig_core, title_tokens) * 12.0, 2)
+
+    if ctx.bigrams:
+        bg_hits = sum(1 for a, b in ctx.bigrams if f"{a} {b}" in title_norm)
+        parts["bigrams"] = round((bg_hits / len(ctx.bigrams)) * 10.0, 2)
+    else:
+        parts["bigrams"] = 0.0
+
+    fuzz_target = core_phrase or cleaned_phrase
+    fuzz_ratio = (
+        difflib.SequenceMatcher(None, fuzz_target, title_norm[: max(len(fuzz_target) + 30, 80)]).ratio()
+        if fuzz_target and title_norm
+        else 0.0
+    )
+    parts["fuzzy"] = round(fuzz_ratio * 8.0, 2)
+
+    qual = 0.0
+    for term, bonus in QUALITY_POSITIVE_TERMS:
+        if term in title_token_set or (len(term) > 4 and term in name_lower):
+            qual += bonus
+    parts["quality"] = round(min(12.0, qual), 2)
+
+    title_years = [int(y) for y in RE_YEAR.findall(name_raw)]
+    year_bonus = 0.0
+    if ctx.years and any(y in name_raw for y in ctx.years):
+        year_bonus = 5.0
+    elif title_years:
+        newest = max(title_years)
+        if newest >= CURRENT_YEAR:
+            year_bonus = 3.0
+        elif newest >= CURRENT_YEAR - 2:
+            year_bonus = 2.0
+        elif newest >= CURRENT_YEAR - 4:
+            year_bonus = 0.8
+    parts["year"] = year_bonus
+
+    parts["consensus"] = round(
+        min(10.0, max(0, sources_count - 1) * 4.0) + min(6.0, max(0, query_hits - 1) * 1.5),
+        2,
+    )
+
+    seeders = max(0, int(item.get("seeders", 0)))
+    parts["seeders"] = round(min(12.0, math.log1p(seeders) * 3.0), 2) if seeders > 0 else -6.0
+
+    penalty = 0.0
+    size = max(0, int(item.get("size", 0)))
+    if not ctx.expects_book and 0 < size < 10 * 1000 * 1000:
+        penalty -= 12.0
+    elif not ctx.expects_book and 10 * 1000 * 1000 <= size < 50 * 1000 * 1000:
+        penalty -= 4.0
+
+    raw_lower = ctx.raw.lower()
+    for bad, pen in SPAM_PENALTY_TERMS:
+        if bad in raw_lower:
+            continue
+        if bad.startswith("."):
+            if bad in name_lower:
+                penalty -= pen
+        elif bad in title_token_set or (" " in bad and bad in name_lower):
+            penalty -= pen
+    parts["penalty"] = round(penalty, 2)
+
+    total = max(0.0, round(sum(parts.values()), 2))
+    item["_score"] = total
+    item["_breakdown"] = parts
+    return total, parts
+
+
+def score_item(item: Dict[str, Any], phrase: str) -> None:
+    """Backward-compatible wrapper using score_item_v2."""
+    ctx = parse_input_context(phrase)
+    score_item_v2(item, ctx)
+
+
+def merge_and_rank_results(
+    raw_items: List[Dict[str, Any]],
+    ctx: QueryContext,
+    min_seeds: int = 0,
+    sort_by: str = "score",
+) -> List[Dict[str, Any]]:
+    merged: Dict[str, Dict[str, Any]] = {}
+    for it in raw_items:
+        h = it.get("_hash") or extract_hash_from_magnet(it.get("magnet", ""))
+        if not h:
+            continue
+        it["_hash"] = h
+        src = str(it.get("source") or "?")
+        qhit = str(it.get("_query") or "")
+        if h not in merged:
+            entry = dict(it)
+            entry["_sources"] = {src}
+            entry["_queries"] = {qhit} if qhit else set()
+            merged[h] = entry
+        else:
+            cur = merged[h]
+            cur["_sources"].add(src)
+            if qhit:
+                cur["_queries"].add(qhit)
+            cur["seeders"] = max(int(cur.get("seeders", 0)), int(it.get("seeders", 0)))
+            if int(it.get("size", 0)) > int(cur.get("size", 0)):
+                cur["size"] = int(it["size"])
+            cand_name = str(it.get("name", ""))
+            cur_name = str(cur.get("name", ""))
+            if len(cand_name) > len(cur_name) and "-" not in cand_name:
+                cur["name"] = cand_name
+
+    final_items: List[Dict[str, Any]] = []
+    for entry in merged.values():
+        if int(entry.get("seeders", 0)) < min_seeds:
+            continue
+        srcs = sorted(entry.pop("_sources"))
+        qhits = sorted(entry.pop("_queries"))
+        entry["source"] = "+".join(srcs)
+        entry["sources"] = srcs
+        entry["matched_queries"] = qhits
+        score_item_v2(entry, ctx, sources_count=len(srcs), query_hits=max(1, len(qhits)))
+        final_items.append(entry)
+
+    relevant = [
+        it for it in final_items
+        if it.get("_breakdown", {}).get("coverage", 0.0) >= 6.0
+        or it.get("_breakdown", {}).get("exact", 0.0) > 0
+        or it.get("_breakdown", {}).get("fuzzy", 0.0) >= 4.0
+    ]
+    final_items = relevant
+
+    if sort_by == "seeds":
+        final_items.sort(key=lambda it: (it.get("seeders", 0), it.get("_score", 0.0)), reverse=True)
+    elif sort_by == "size":
+        final_items.sort(key=lambda it: (it.get("size", 0), it.get("_score", 0.0)), reverse=True)
+    else:
+        final_items.sort(
+            key=lambda it: (it.get("_score", 0.0), it.get("seeders", 0), it.get("size", 0)),
+            reverse=True,
+        )
+    return final_items
+
+
+# --------------------------------------------------------------------------
+# Parallel search orchestration with circuit breaker & adaptive early stop
+# --------------------------------------------------------------------------
+
+def _run_source_query(
+    source_name: str,
+    source_func: Callable[..., List[Dict[str, Any]]],
+    phrase: str,
+    use_cache: bool,
+) -> Tuple[str, str, List[Dict[str, Any]], Optional[str]]:
+    guard = _SOURCE_GUARDS.get(source_name)
+    if guard and guard.is_open():
+        return source_name, phrase, [], "circuit-open"
+    if guard:
+        guard.acquire_slot()
+    try:
+        results = source_func(phrase, use_cache=use_cache)
+    except Exception as exc:
+        if guard and guard.record_failure():
+            log(f"circuit breaker opened for '{source_name}' after repeated failures")
+        if DEBUG:
+            traceback.print_exc()
+        return source_name, phrase, [], str(exc)
+
+    if guard:
+        guard.record_success()
+    for it in results:
+        it["_query"] = phrase
+        h = extract_hash_from_magnet(it.get("magnet", ""))
+        if h:
+            it["_hash"] = h
+    return source_name, phrase, results, None
+
+
+def execute_search_plan(
+    ctx: QueryContext,
+    selected: List[QueryCandidate],
+    only: Optional[str] = None,
+    workers: int = DEFAULT_WORKERS,
+    use_cache: bool = True,
+    early_stop: bool = True,
+    early_stop_hits: int = 8,
+    early_stop_min_queries: int = 3,
+    min_seeds: int = 0,
+    sort_by: str = "score",
+    sources: Optional[Sequence[Tuple[str, Callable[..., List[Dict[str, Any]]]]]] = None,
+    exclude_udemy: bool = False,
+) -> Tuple[List[Dict[str, Any]], Set[str], List[str]]:
+    active_sources = [
+        (name, fn) for name, fn in (sources if sources is not None else SOURCES)
+        if not only or name == only
+    ]
+    all_raw: List[Dict[str, Any]] = []
+    excluded = set()
+    sources_failed: Set[str] = set()
+    sources_succeeded: Set[str] = set()
+    executed_queries: List[str] = []
+
+    worker_count = max(1, min(workers, max(1, len(active_sources) * 2)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+        for q_idx, cand in enumerate(selected, 1):
+            phrase = cand.text
+            futures = []
+            for sname, sfn in active_sources:
+                guard = _SOURCE_GUARDS.get(sname)
+                if guard and guard.is_open():
+                    sources_failed.add(sname)
+                    continue
+                futures.append(
+                    executor.submit(_run_source_query, sname, sfn, phrase, use_cache)
+                )
+            if not futures:
+                break
+            executed_queries.append(phrase)
+            batch_hits = 0
+            for fut in concurrent.futures.as_completed(futures):
+                sname, _phr, res, err = fut.result()
+                if err:
+                    if err != "circuit-open":
+                        log(f"source '{sname}' failed on '{phrase}': {err}")
+                    sources_failed.add(sname)
+                else:
+                    sources_succeeded.add(sname)
+                    batch_hits += len(res)
+                    all_raw.extend(res)
+            if exclude_udemy:
+                # Remove alternate names of the same swarm before counting strong hits.
+                excluded.update(it.get("_hash") for it in all_raw
+                                if re.search(r"u[\W_]*d[\W_]*e[\W_]*m[\W_]*y", it.get("name", ""), re.I))
+                all_raw = [it for it in all_raw if it.get("_hash") not in excluded]
+            if batch_hits:
+                log(f"query {q_idx}/{len(selected)} '{phrase}': {batch_hits} hit(s)")
+
+            if early_stop and q_idx >= early_stop_min_queries and all_raw:
+                interim = merge_and_rank_results(all_raw, ctx, min_seeds=min_seeds, sort_by="score")
+                strong = [
+                    it for it in interim
+                    if it.get("_score", 0.0) >= 52.0 and it.get("seeders", 0) >= 3
+                ]
+                if len(strong) >= early_stop_hits:
+                    log(
+                        f"early-stop after {q_idx}/{len(selected)} queries "
+                        f"({len(strong)} high-confidence live hits)"
+                    )
+                    break
+
+    truly_failed = sources_failed - sources_succeeded
+    ranked = merge_and_rank_results(all_raw, ctx, min_seeds=min_seeds, sort_by=sort_by)
+    return ranked, truly_failed, executed_queries
+
+
+def fetch_results(phrase: str, only: Optional[str] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Backward-compatible single-phrase fetch helper."""
+    ctx = parse_input_context(phrase)
+    cand = QueryCandidate(
+        text=phrase,
+        strategy="direct",
+        tokens=tuple(tokenize(phrase)),
+        core_tokens=tuple(ctx.core_tokens),
+        canonical=canonical_key(phrase),
+        selected=True,
+    )
+    items, failed, _executed = execute_search_plan(
+        ctx, [cand], only=only, early_stop=False, workers=3, exclude_udemy=True,
+    )
+    return items, sorted(failed)
+
+
+# --------------------------------------------------------------------------
+# UI + handoff
+# --------------------------------------------------------------------------
+
+def render_candidates(
+    all_ranked: List[QueryCandidate],
+    selected: List[QueryCandidate],
+    limit: int = 150,
+) -> None:
+    print()
+    print(
+        f"Query optimization plan: {len(all_ranked)} unique candidate(s) generated, "
+        f"{len(selected)} optimal selected for execution."
+    )
+    print("  #   SEL  SCORE   MMR     STRATEGY              QUERY")
+    print("-" * 106)
+    for i, c in enumerate(all_ranked[:limit], 1):
+        sel = "YES" if c.selected else " - "
+        mmr = f"{c.mmr_score:.3f}" if c.selected else "  -  "
+        print(
+            f" {i:>3}  {sel}  {c.score:>5.1f}  {mmr}   "
+            f"{c.strategy:<20}  {c.text[:55]}"
+        )
+    if len(all_ranked) > limit:
+        print(f"... ({len(all_ranked) - limit} more candidates omitted)")
+    print()
+
+
+# Anonymous downloads from official open course publishers only.
+MIT = "https://ocw.mit.edu"
+YALE = "https://oyc.yale.edu"
+OPEN_SOURCES = ("mit", "yale", "microsoft", "github")
+# Publisher repositories, pinned to their public curriculum branches.
+PROJECTS = {
+    "docker/getting-started": ("master", "Docker Getting Started Tutorial"),
+    "golang/tour": ("master", "A Tour of Go Programming"),
+    "TheOdinProject/curriculum": ("main", "The Odin Project Full Stack Web Development HTML CSS JavaScript React Node.js Ruby"),
+    "DataTalksClub/data-engineering-zoomcamp": ("main", "Data Engineering Zoomcamp Docker SQL Spark Kafka"),
+    "DataTalksClub/machine-learning-zoomcamp": ("main", "Machine Learning Zoomcamp Python"),
+    "DataTalksClub/mlops-zoomcamp": ("main", "MLOps Zoomcamp Machine Learning Operations"),
+    "DataTalksClub/llm-zoomcamp": ("main", "LLM Zoomcamp Large Language Models RAG"),
+    "fastai/course22": ("master", "Practical Deep Learning for Coders Python Notebooks"),
+    "huggingface/course": ("main", "Hugging Face Transformers NLP and LLM Course"),
+    "huggingface/deep-rl-class": ("main", "Hugging Face Deep Reinforcement Learning"),
+    "huggingface/agents-course": ("main", "Hugging Face AI Agents Course"),
+    "huggingface/smol-course": ("main", "Hugging Face Smol Course Fine Tuning Language Models"),
+}
+CURRICULA = {
+    "AI-For-Beginners": "Artificial Intelligence AI for Beginners",
+    "ML-For-Beginners": "Machine Learning ML for Beginners with Python",
+    "Data-Science-For-Beginners": "Data Science for Beginners with Python",
+    "Web-Dev-For-Beginners": "Web Development for Beginners HTML CSS JavaScript",
+    "IoT-For-Beginners": "Internet of Things IoT for Beginners",
+    "generative-ai-for-beginners": "Generative AI for Beginners with Python and TypeScript",
+    "ai-agents-for-beginners": "AI Agents for Beginners",
+    "mcp-for-beginners": "Model Context Protocol MCP for Beginners",
+    "generative-ai-for-beginners-dotnet": "Generative AI for Beginners .NET C#",
+    "generative-ai-with-javascript": "Generative AI with JavaScript",
+}
+AR_TERMS = {
+    "التعلم العميق": "deep learning", "دوكر": "docker", "رياكت": "react",
+    "هندسة البيانات": "data engineering", "تطوير الويب": "web development",
+    "بايثون": "python", "البايثون": "python", "بايتون": "python",
+    "الذكاء الاصطناعي": "artificial intelligence", "تعلم الآلة": "machine learning",
+    "تعلم الالة": "machine learning", "علم البيانات": "data science",
+    "تحليل البيانات": "data analysis", "علوم الحاسوب": "computer science",
+    "هياكل البيانات": "data structures",
+    "برمجة": "programming", "البرمجة": "programming", "فيزياء": "physics",
+    "الفيزياء": "physics", "الرياضيات": "mathematics", "رياضيات": "mathematics",
+    "الخوارزميات": "algorithms", "خوارزميات": "algorithms", "جافا": "java",
+    "جافاسكربت": "javascript", "جافا سكريبت": "javascript", "الكيمياء": "chemistry",
+    "اقتصاد": "economics", "الاقتصاد": "economics", "علم النفس": "psychology",
+    "التفاضل والتكامل": "calculus", "الجبر الخطي": "linear algebra",
+}
+NOISE = {"كورس", "دورة", "مجاني", "مجانية", "للمبتدئين", "من", "الصفر", "تعلم",
+         "تحميل", "دورات", "كاملة", "كامل", "في", "الى", "الاحتراف", "يوديمي",
+         "zip", "mp4", "mp3", "download", "torrent"}
+
+
+def topic_context(ctx):
+    text = ctx.cleaned.lower()
+    for ar, en in sorted(AR_TERMS.items(), key=lambda pair: -len(pair[0])):
+        text = re.sub(r"(?<!\w)" + ar + r"(?!\w)", en, text)
+    ignored = NOISE | GENERIC_COURSE_WORDS | STOPWORDS
+    if "learning" in text:
+        ignored -= {"deep", "learning"}
+    if "full stack" in text:
+        ignored.discard("full")
+    terms = [t for t in tokenize(text) if t not in ignored]
+    terms = ["development" if t == "developer" else t for t in terms]
+    topic = parse_input_context(" ".join(terms) or text)
+    topic.years = ctx.years
+    return topic
+
+
+def catalog(source, cache):
+    if source == "github":
+        for repo, (_, title) in PROJECTS.items():
+            yield title, "https://github.com/" + repo
+        return
+    if source == "microsoft":
+        for repo, title in CURRICULA.items():
+            yield title, "https://github.com/microsoft/" + repo
+        return
+    if source == "mit":
+        page = http_get(MIT + "/sitemap.xml", use_cache=cache).decode()
+        for slug in re.findall(r"<loc>https://ocw\.mit\.edu/courses/([\w.-]+)/sitemap.xml", page):
+            title = re.sub(r"^(?:[a-z]*\d+[a-z]*-)(?:[a-z]*\d+[a-z]*-)?", "", slug)
+            yield title.replace("-", " ").title(), MIT + "/courses/" + slug + "/download/"
+    else:
+        page = http_get(YALE + "/courses", use_cache=cache).decode()
+        titles = dict(re.findall(r'href="(/[\w-]+/[\w-]+-\d+[a-z]?)"[^>]*>([^<]+)</a>', page))
+        for path, title in titles.items():
+            yield html_lib.unescape(title.strip()), YALE + path
+
+
+def links(page):
+    return list(dict.fromkeys(html_lib.unescape(x) for x in
+                              re.findall(r'href="([^"]+)"', page)))
+
+
+def yale_audio(lecture, cache):
+    page = http_get(lecture, use_cache=cache).decode()
+    return YALE + next(x for x in links(page)
+                       if re.fullmatch(r"/sites/default/files/courses/[\w./-]+\.mp3", x)
+                       and ".." not in x)
+
+
+def valid_prefix(kind, data):
+    if kind == "zip":
+        return data.startswith(b"PK\x03\x04")
+    if kind == "video":
+        return data[4:8] == b"ftyp"
+    return data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 255 and data[1] & 224 == 224)
+
+
+def probe_file(url, kind):
+    with stream_url(url, 12, probe=True) as (response, status):
+        if status not in (200, 206) or not valid_prefix(kind, response.read(64)):
+            raise SourceError("unexpected file or login page")
+        if status == 206:
+            return safe_to_int(response.headers.get("Content-Range", "").split("/")[-1])
+        return safe_to_int(response.headers.get("Content-Length"))
+
+
+def decode_torrent(data):
+    # Decode bounded public metadata only. Reject malformed lengths and nesting.
+    pos = 0
+
+    def read(depth=0):
+        nonlocal pos
+        if depth > 20 or pos >= len(data):
+            raise ValueError("invalid torrent")
+        tag = data[pos:pos+1]
+        if tag in (b"l", b"d"):
+            pos += 1
+            obj = [] if tag == b"l" else {}
+            while data[pos:pos+1] != b"e":
+                part = read(depth+1)
+                if tag == b"l":
+                    obj.append(part)
+                else:
+                    if not isinstance(part, bytes) or part in obj:
+                        raise ValueError("invalid key")
+                    obj[part] = read(depth+1)
+            pos += 1
+            return obj
+        if tag == b"i":
+            end = data.index(b"e", pos+1, pos+24)
+            value = int(data[pos+1:end])
+            pos = end+1
+            return value
+        end = data.index(b":", pos, pos+10)
+        length = int(data[pos:end])
+        pos = end+1+length
+        if length < 0 or pos > len(data):
+            raise ValueError("invalid string")
+        return data[end+1:pos]
+
+    meta = read()
+    if pos != len(data) or not isinstance(meta, dict):
+        raise ValueError("invalid metadata")
+    return meta
+
+
+def check_webseed(item, urls, cache):
+    sample = next((x for x in urls if x.startswith("https://archive.org/download/")), None)
+    if not sample:
+        return None
+    identifier, filename = sample.split("/")[-2:]
+    url = f"https://archive.org/download/{identifier}/{identifier}_archive.torrent"
+    data = http_get(url, use_cache=cache)
+    meta = decode_torrent(data)
+    seeds = meta.get(b"url-list", [])
+    if isinstance(seeds, bytes):
+        seeds = [seeds]
+    info = meta[b"info"]
+    if (b"https://archive.org/download/" not in seeds or
+            info[b"name"] != identifier.encode() or not info.get(b"pieces")):
+        return None
+    files = info[b"files"]
+    target = next(f for f in files if f[b"path"] == [urllib.parse.unquote_to_bytes(filename)])
+    size = probe_file(sample, "video")
+    if not size or target[b"length"] != size:
+        return None
+    item.update(method="webseed", format="webseed", files=len(files), url=url,
+                free_verified=True, size=sum(f[b"length"] for f in files), first_file_size=size,
+                sources=["mit"], seeders=0, magnet="", checked="webseed-sample",
+                _torrent=data)
+    return item
+
+
+def verify_course(item, fmt, cache):
+    source, page_url = item["source"], item["page"]
+    choices = {}
+    if source == "github":
+        repo = page_url[len("https://github.com/"):]
+        branch = PROJECTS[repo][0]
+        choices["zip"] = [f"https://codeload.github.com/{repo}/zip/refs/heads/{branch}"]
+    elif source == "microsoft":
+        repo = page_url.split("/")[-1]
+        choices["zip"] = [f"https://codeload.github.com/microsoft/{repo}/zip/refs/heads/main"]
+    elif source == "mit":
+        urls = links(http_get(page_url, use_cache=cache).decode())
+        root = page_url[:-len("download/")]
+        media = []
+        if fmt != "zip":
+            for path in urls:
+                if re.fullmatch(re.escape(root[len(MIT):]) + r"resources/[\w-]*videos[\w-]*/", path):
+                    try:
+                        media.extend(links(http_get(MIT + path, use_cache=cache).decode()))
+                    except SourceError:
+                        log(f"Partial video list for {item['name']}")
+        media = [urllib.parse.urljoin(page_url, x) for x in media + urls]
+        choices["video"] = list(dict.fromkeys(
+            x for x in media if ".." not in x and (
+                re.fullmatch(re.escape(root) + r"[\w.%-]+\.mp4", x) or
+                re.fullmatch(r"https://archive\.org/download/[Mm][Ii][Tt][\w.-]*/[\w.%-]+\.mp4", x)
+            )))
+        if fmt == "webseed":
+            return check_webseed(item, choices["video"], cache)
+        choices["zip"] = [x for x in urls if x.startswith(root) and x.endswith(".zip")
+                          and ".." not in x][:1]
+    else:
+        urls = links(http_get(page_url, use_cache=cache).decode())
+        lectures = [YALE + x for x in urls if re.fullmatch(
+            re.escape(page_url[len(YALE):]) + r"/lecture-\d+", x)]
+        if lectures:
+            item["_lectures"] = lectures
+            choices["audio"] = [yale_audio(lectures[0], cache)]
+    for kind, urls in choices.items():
+        if not urls or fmt not in ("any", kind):
+            continue
+        try:
+            size = probe_file(urls[0], kind)
+        except Exception as exc:
+            if DEBUG:
+                log(str(exc))
+            continue
+        count = len(item.get("_lectures", urls))
+        if kind in ("video", "audio"):
+            bonus = round(min(8.0, math.log2(count) * 2), 2)
+            item["_breakdown"]["lectures"] = bonus
+            item["_score"] = round(item["_score"] + bonus, 2)
+        item.update(method="https", format=kind, files=count, url=urls[0], _urls=urls,
+                    free_verified=True, size=size if count == 1 else 0, first_file_size=size,
+                    sources=[source], seeders=0, magnet="", checked="first-file-signature")
+        return item
+    return None
+
+
+def open_search(ctx, args, workers):
+    topic = topic_context(ctx)
+    sources = [s for s in OPEN_SOURCES if not args.source or args.source == s]
+    if args.format != "any":
+        sources = [s for s in sources if args.format in
+                   {"mit": ("zip", "video", "webseed"), "yale": ("audio",), "microsoft": ("zip",), "github": ("zip",)}[s]]
+    failed, candidates, results = set(), [], []
+    cache = not args.no_cache
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs = {pool.submit(lambda s: list(catalog(s, cache)), s): s for s in sources}
+        for job in concurrent.futures.as_completed(jobs):
+            source = jobs[job]
+            try:
+                rows = job.result()
+                if not rows:
+                    raise SourceError("empty catalog")
+            except Exception as exc:
+                log(f"{source}: {exc}")
+                failed.add(source)
+                continue
+            for name, page in rows:
+                item = dict(name=name, page=page, source=source, matched_queries=[topic.cleaned])
+                score, parts = score_item_v2(item, topic)
+                # A generic match such as "development" does not imply web development.
+                weak = {"development", "programming", "introduction", "science", "data",
+                        "design", "systems", "analysis", "engineering", "computer"}
+                terms = set(topic.core_tokens)
+                hits = terms.intersection(tokenize(name))
+                if len(terms) > 1 and hits and hits < terms and hits <= weak:
+                    continue
+                if parts["coverage"] < 12 and not parts["exact"]:
+                    continue
+                if not parts["coverage"] or (
+                        parts["coverage"] < 16 and not set(topic.core_tokens).intersection(tokenize(name))):
+                    continue
+                item["_score"] = round(score - parts.pop("seeders"), 2)
+                candidates.append(item)
+        candidates.sort(key=lambda x: (-x["_score"], x["page"]))
+        limit = 80 if args.ultra else 40 if args.deep else 16
+        if args.max_queries is not None:
+            limit = max(1, min(150, args.max_queries))
+        jobs = {pool.submit(verify_course, it, args.format, cache): it
+                for it in candidates[:limit]}
+        for job in concurrent.futures.as_completed(jobs):
+            try:
+                item = job.result()
+                if item:
+                    results.append(item)
+            except Exception as exc:
+                if DEBUG:
+                    log(f"{jobs[job]['page']}: {exc}")
+        if jobs and not results:
+            log("No matching files passed the requested format and availability checks.")
+    return results, failed, sources, topic.cleaned
+
+
+def download_course(item):
+    import tempfile
+    from pathlib import Path
+    kind = item["format"]
+    ext = {"video": "mp4", "audio": "mp3", "zip": "zip"}[kind]
+    folder = Path(tempfile.mkdtemp(dir=".", prefix="dn-" + re.sub(
+        r"[^A-Za-z0-9-]+", "-", item["name"])[:65] + "-"))
+    print(f"Output: {folder}")
+    failed = 0
+    for i in range(item["files"]):
+        path = folder / f"{i+1:03d}.{ext}"
+        temp = path.with_suffix(".part")
+        try:
+            url = (yale_audio(item["_lectures"][i], True) if i and kind == "audio"
+                   else item["_urls"][i])
+            log(f"{i+1}/{item['files']} {url}")
+            with stream_url(url, 60) as (response, status):
+                prefix = response.read(64)
+                if status != 200 or not valid_prefix(kind, prefix):
+                    raise SourceError("file check failed")
+                with temp.open("xb") as out:
+                    out.write(prefix)
+                    shutil.copyfileobj(response, out)
+                length = safe_to_int(response.headers.get("Content-Length"))
+                if length and temp.stat().st_size != length:
+                    raise SourceError("incomplete download")
+            temp.rename(path)
+        except Exception as exc:
+            log(f"file {i+1} failed: {exc}")
+            failed += 1
+    return int(bool(failed))
+
+
+def organize(items, args):
+    items.sort(key=lambda x: x.get("page") or x.get("_hash", ""))
+    items.sort(key=lambda x: (x.get("free_verified", False), x["_score"],
+                              x.get("seeders", 0), x.get("size", 0)), reverse=True)
+    if args.sort != "score":
+        items.sort(key=lambda x: x.get("seeders" if args.sort == "seeds" else "size", 0),
+                   reverse=True)
+    groups = {}
+    for x in items:
+        key = tuple(t for t in tokenize(x["name"]) if t not in
+                    {"1080p", "720p", "2160p", "webrip", "x264", "x265", "h264", "h265"})
+        group = (key, x["method"], x.get("format"))
+        if group in groups and not args.all_versions:
+            groups[group]["alternatives"] += 1
+        else:
+            x["alternatives"] = 0
+            groups[group if not args.all_versions else len(groups)] = x
+    return list(groups.values())
+
+
+def render(items: List[Dict[str, Any]], explain: bool = False) -> None:
+    print()
+    for i, it in enumerate(items, 1):
+        print(f"{i:>3}. {it['name']}  [{it['source']} | {it['_score']:.1f}]")
+        if it.get("method") == "web":
+            print(f"     WEB {it.get('format', 'file')} | downloadable | site: {it.get('source', '?')} "
+                  f"| size {fmt_size(it.get('size', 0))} | {it.get('checked', 'probed')}")
+            print(f"     {it.get('url', '')}")
+            if it.get("page") and it.get("page") != it.get("url"):
+                print(f"     page: {it['page']}")
+        elif it.get("method") == "webseed":
+            print(f"     FREE WebSeed | {it['files']} archive files | {fmt_size(it['size'])} "
+                  "| sample checked | P2P possible")
+            print(f"     {it['url']}")
+        elif it.get("free_verified"):
+            label = {"audio": "MP3 lectures", "video": "MP4 lectures",
+                     "zip": "ZIP materials (video not guaranteed)"}[it["format"]]
+            print(f"     FREE HTTPS | {label} x {it['files']} | first file checked "
+                  f"{fmt_size(it['first_file_size'])}")
+            print(f"     {it['page']}")
+        else:
+            print(f"     TORRENT | free status unknown | reported seeds: {it['seeders']} | "
+                  f"{fmt_size(it['size'])}")
+        if it.get("alternatives"):
+            print(f"     +{it['alternatives']} similar versions (--all-versions)")
+        if explain and it.get("_breakdown"):
+            bd = it["_breakdown"]
+            detail = " ".join(f"{k}={v}" for k, v in bd.items() if v != 0)
+            q_cnt = len(it.get("matched_queries") or [])
+            print(f"       -> [{detail}] (hits:{q_cnt})")
+    print()
+
+
+def choose(items: List[Dict[str, Any]], explain: bool = False, top: int = 25) -> Optional[Dict[str, Any]]:
+    shown = items[:top]
+    render(shown, explain=explain)
+    for _attempt in range(3):
+        try:
+            raw = input("enter # to download, 'a' = best, Enter/q = quit: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        if raw in ("", "q", "quit"):
+            return None
+        if raw == "a":
+            return shown[0] if shown else None
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(shown):
+                return shown[idx - 1]
+        print(f"invalid choice: {raw!r} — try again")
+    print("too many invalid attempts — quitting.")
+    return None
+
+
+def find_dn() -> Optional[str]:
+    exe = shutil.which("dn")
+    if exe:
+        return exe
+    for cand in (
+        "/usr/local/bin/dn",
+        os.path.expanduser("~/bin/dn"),
+        os.path.expanduser("~/.local/bin/dn"),
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def hand_to_dn(magnet: str) -> int:
+    dn = find_dn()
+    if dn:
+        try:
+            log("starting download via dn (session + file selection)...")
+            return subprocess.call([dn, magnet])
+        except OSError as exc:
+            log(f"dn failed to launch ({exc}) — falling back")
+    aria2c = shutil.which("aria2c")
+    if aria2c:
+        try:
+            log("using aria2c directly...")
+            return subprocess.call([
+                aria2c, "--seed-time=0", "--enable-dht=true",
+                "--enable-dht6=true", "--bt-enable-lpd=true",
+                "--", magnet,
+            ])
+        except OSError as exc:
+            log(f"aria2c failed to launch ({exc})")
+    print("no downloader found (dn/aria2c). Copy this magnet manually:")
+    print(magnet)
+    return 1
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=TOOL_NAME,
+        description=(
+            "Free course search: checks official downloads, expands 100+ query candidates, "
+            "ranks & optimizes them with MMR diversity, searches public "
+            "sources in parallel, and ranks merged results."
+        ),
+    )
+    parser.add_argument("query", nargs="+", help="course name, video query, or URL (spaces allowed without quotes)")
+    parser.add_argument("--auto", action="store_true",
+                        help="download a strong verified free match without prompting")
+    parser.add_argument("--source", choices=[*OPEN_SOURCES, "tpb", "solid", "1337x"],
+                        help="one source (torrent indexes explicitly opt into unverified results)")
+    parser.add_argument("--include-unverified", action="store_true",
+                        help="also search torrent indexes, excluding Udemy titles")
+    parser.add_argument("--format", choices=["any", "video", "audio", "zip", "webseed"], default="any",
+                        help="select MP4, MP3, ZIP or Archive.org WebSeed torrent")
+    parser.add_argument("--all-versions", action="store_true", help="show duplicate title variants")
+    parser.add_argument("--tor", action="store_true", help="use local Tor for HTTPS, no P2P handoff")
+    parser.add_argument("--tor-port", type=int, default=9050, help="local Tor SOCKS port")
+    parser.add_argument("--list-only", action="store_true",
+                        help="only show matches, no download")
+    parser.add_argument("--deep", action="store_true",
+                        help="probe up to 40 open courses or run 24 torrent queries")
+    parser.add_argument("--ultra", action="store_true",
+                        help="probe up to 80 open courses or run 50 torrent queries")
+    parser.add_argument("--max-queries", type=int, default=None,
+                        help="torrent queries or maximum open courses to probe (1-150)")
+    parser.add_argument("--candidates-count", type=int, default=DEFAULT_MIN_CANDIDATES,
+                        help=f"minimum candidate queries to generate (default: {DEFAULT_MIN_CANDIDATES})")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
+                        help=f"parallel worker threads (default: {DEFAULT_WORKERS})")
+    parser.add_argument("--min-seeds", type=int, default=0,
+                        help="filter torrents with fewer than N reported seeders")
+    parser.add_argument("--sort", choices=["score", "seeds", "size"], default="score",
+                        help="sort results by score, seeds, or size (default: score)")
+    parser.add_argument("--top", type=int, default=25,
+                        help="maximum rows displayed (default: 25)")
+    parser.add_argument("--show-candidates", action="store_true",
+                        help="display the generated 100+ candidates and selected tier")
+    parser.add_argument("--plan-only", action="store_true",
+                        help="only build & print the query optimization plan (no network)")
+    parser.add_argument("--explain", action="store_true",
+                        help="show per-result score breakdown")
+    parser.add_argument("--json", action="store_true",
+                        help="emit machine-readable JSON output")
+    parser.add_argument("--no-early-stop", action="store_true",
+                        help="do not stop early when strong matches are found")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="disable in-memory HTTP response cache")
+    parser.add_argument("--no-web", action="store_true",
+                        help="skip the multi-engine web research and 467-site indexed sweep")
+    parser.add_argument("--engines", default="",
+                        help="comma separated engines (default: all " + str(len(SEARCH_ENGINES)) + ": " + ", ".join(SEARCH_ENGINES) + ")")
+    parser.add_argument("--sites", type=int, default=None,
+                        help=f"number of catalog sites to verify with site: queries (default: all {len(WEB_SITES)})")
+    parser.add_argument("--probe-limit", type=int, default=240,
+                        help="maximum matched URLs to probe for downloadable media (default: 240)")
+    parser.add_argument("--top-sites", type=int, default=25,
+                        help="number of best downloadable sites to report (default: 25)")
+    parser.add_argument("--debug", action="store_true",
+                        help="print full tracebacks on source failures")
+    parser.add_argument("--version", action="version", version=f"{TOOL_NAME} {VERSION}")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    global DEBUG, TOR_PORT
+    args = build_parser().parse_args(argv)
+    DEBUG = bool(args.debug)
+    TOR_PORT = args.tor_port if args.tor else 0
+
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+    query = " ".join(args.query).strip()
+    if len(query) < 2:
+        print("query too short.", file=sys.stderr)
+        return 2
+
+    if args.max_queries is not None:
+        max_q = max(1, min(150, args.max_queries))
+    elif args.ultra:
+        max_q = 50
+    elif args.deep:
+        max_q = 24
+    else:
+        max_q = 8
+
+    min_cands = max(100, args.candidates_count)
+    early_stop = not (args.deep or args.ultra or args.no_early_stop)
+    use_cache = not args.no_cache
+    reset_runtime_state(use_cache=use_cache)
+
+    ctx, all_ranked, selected = build_search_plan(
+        query,
+        max_queries=max_q,
+        min_candidates=min_cands,
+        max_pool=max(DEFAULT_MAX_POOL, min_cands + 80),
+    )
+    usable = [c for c in all_ranked if "udemy" not in c.tokens]
+    if usable and len(usable) >= min(max_q, len(selected)):
+        for c in all_ranked:
+            c.selected = False
+        _, selected = optimize_query_candidates(ctx, usable, max_queries=max_q)
+    if not selected:
+        print(f"could not build a search plan from: {query[:80]}", file=sys.stderr)
+        return 2
+
+    if args.plan_only:
+        if args.json:
+            print(json.dumps({
+                "query": query,
+                "cleaned": ctx.cleaned,
+                "candidates_total": len(all_ranked),
+                "candidates_selected": len(selected),
+                "selected": [c.to_dict() for c in selected],
+                "candidates": [c.to_dict() for c in all_ranked],
+            }, ensure_ascii=False, indent=2))
+        else:
+            render_candidates(all_ranked, selected, limit=max(150, len(all_ranked)))
+        return 0
+
+    if args.show_candidates and not args.json:
+        render_candidates(all_ranked, selected, limit=max(150, len(all_ranked)))
+
+    if args.tor:
+        if not 1 <= TOR_PORT <= 65535:
+            log("invalid Tor port")
+            return 2
+        try:
+            import requests, socks
+            with socket.create_connection(("127.0.0.1", TOR_PORT), timeout=3):
+                pass
+        except (ImportError, OSError):
+            log("Tor unavailable. Install requests[socks] and start Tor SOCKS. No direct fallback.")
+            return 3
+    torrent_only = args.source and args.source not in OPEN_SOURCES
+    if args.format != "any" and torrent_only:
+        log("--format requires a direct source")
+        return 2
+    workers = max(1, min(12, args.workers))
+    good, sources_failed, active_names, executed = [], set(), [], []
+    if not torrent_only:
+        good, sources_failed, active_names, topic = open_search(ctx, args, workers)
+        if not active_names:
+            log("format unavailable for this source")
+            return 2
+        executed.append(topic)
+    if torrent_only or (args.include_unverified and not args.source and args.format == "any"):
+        active_names.extend(n for n, _ in SOURCES if not args.source or n == args.source)
+        torrents, failed, queries = execute_search_plan(
+            ctx, selected, only=args.source, workers=workers, use_cache=use_cache, exclude_udemy=True,
+            early_stop=early_stop, min_seeds=max(0, args.min_seeds), sort_by=args.sort)
+        sources_failed.update(failed)
+        executed.extend(queries)
+        for it in torrents:
+            it["name"] = "".join(c for c in it["name"] if c.isprintable())
+            it.update(method="torrent", free_verified=False, checked="index-only")
+            good.append(it)
+    web_payload: Optional[Dict[str, Any]] = None
+    if not args.source and not args.no_web:
+        try:
+            web_items, web_payload = web_research(query, args, workers, use_cache)
+            good.extend(web_items)
+        except Exception as exc:
+            log(f"web research layer failed: {exc}")
+            if DEBUG:
+                traceback.print_exc()
+            web_payload = {"error": str(exc), "query": query}
+    good = organize(good, args)
+    active = len(active_names)
+    if args.json:
+        payload = {
+            "query": query,
+            "cleaned": ctx.cleaned,
+            "candidates_total": len(all_ranked),
+            "candidates_selected": len(selected),
+            "queries_executed": executed,
+            "sources_searched": active_names,
+            "sources_failed": sorted(sources_failed),
+            **({"web": web_payload} if web_payload is not None else {}),
+            "results": [
+                {
+                    "name": it["name"],
+                    **{k: it[k] for k in ("url", "page", "method", "format", "files",
+                       "free_verified", "checked", "alternatives", "first_file_size") if k in it},
+                    "magnet": it["magnet"],
+                    "hash": it.get("_hash", ""),
+                    "score": it.get("_score", 0.0),
+                    "seeders": it.get("seeders", 0),
+                    "size": it.get("size", 0),
+                    "size_human": fmt_size(it.get("size", 0)),
+                    "source": it.get("source", "?"),
+                    "sources": it.get("sources", []),
+                    "matched_queries": it.get("matched_queries", []),
+                    **({"breakdown": it["_breakdown"]} if args.explain and "_breakdown" in it else {}),
+                }
+                for it in good[: max(1, args.top)]
+            ],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if not good:
+            return 3 if sources_failed and len(sources_failed) >= active else 1
+        return 0
+
+    if not good:
+        if sources_failed and len(sources_failed) >= active:
+            print(
+                "All selected sources failed. Check connectivity or use --debug."
+            )
+            return 3
+        print("sources responded but nothing matched. Try --deep or fewer keywords.")
+        return 1
+    if sources_failed:
+        log(f"note: some sources failed: {sorted(sources_failed)}")
+
+    if web_payload is not None:
+        render_web_summary(web_payload)
+    display = good[: max(1, args.top)]
+    if args.list_only:
+        render(display, explain=args.explain)
+        return 0
+
+    if args.auto:
+        chosen = next((it for it in good if it["free_verified"]
+                       and it["_breakdown"].get("coverage", 0) >= 18), None)
+        if not chosen:
+            log("No strong verified free match for --auto. Use interactive selection for unverified results.")
+            return 1
+    else:
+        chosen = choose(good, explain=args.explain, top=max(1, args.top))
+    if not chosen:
+        return 0
+    print(f"\nselected: {chosen['name']}")
+    if chosen.get("method") == "web":
+        return download_web_item(chosen)
+    if chosen["method"] == "webseed":
+        import tempfile
+        from pathlib import Path
+        with tempfile.NamedTemporaryFile(dir=".", suffix=".torrent", delete=False) as dest:
+            dest.write(chosen["_torrent"])
+        print(f"Saved {dest.name}")
+        client = shutil.which("aria2c")
+        if args.tor or not client:
+            log("Metadata saved only. Peer downloads may expose your IP.")
+            return 0
+        return subprocess.call([client, "--seed-time=0", "--allow-overwrite=false",
+                                "--dir=" + str(Path(dest.name).parent), "--", dest.name])
+    if chosen["free_verified"]:
+        return download_course(chosen)
+    if args.tor:
+        log("Tor mode blocks P2P handoff. Torrent peer connections can expose your IP.")
+        return 2
+    print(f"score: {chosen.get('_score', 0.0):.1f} | source: {chosen.get('source', '?')} | seeders: {chosen.get('seeders', 0)}")
+    print(f"magnet: {chosen['magnet']}\n")
+    return hand_to_dn(chosen["magnet"])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\ninterrupted.")
+        sys.exit(130)
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        sys.exit(0)

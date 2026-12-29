@@ -1,0 +1,5709 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+_dn_self="${BASH_SOURCE[0]}"
+while [[ -L "$_dn_self" ]]; do
+  _dn_self_dir="$(cd -P "$(dirname "$_dn_self")" && pwd)"
+  _dn_self="$(readlink "$_dn_self")"
+  [[ "$_dn_self" == /* ]] || _dn_self="$_dn_self_dir/$_dn_self"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$_dn_self")" && pwd)"
+unset _dn_self _dn_self_dir
+BASE_DIR="$HOME/.config/aria2"
+SESSIONS_DIR="$BASE_DIR/sessions"
+LATEST_FILE="$BASE_DIR/latest_session"
+LANG_FILE="$BASE_DIR/lang"
+ARIA_CONF="$BASE_DIR/aria2.conf"
+DRM_CONFIG="$BASE_DIR/drm.json"
+DRM_VENV_DIR="$HOME/.local/share/dn-cli/venv"
+ZOTIFY_VENV_DIR="${DN_ZOTIFY_VENV_DIR:-$HOME/.local/share/dn-cli/zotify-venv}"
+ZOTIFY_REPO_URL="git+https://github.com/Googolplexed0/zotify.git"
+LIBEXEC_DIR="${DN_LIBEXEC_DIR:-/usr/local/share/dn-cli/bin}"
+USER_LIBEXEC_DIR="$HOME/.local/share/dn-cli/bin"
+OUT_DIR="$HOME/Downloads"
+
+DN_CONFIG_FILE="${DN_CONFIG_FILE:-$BASE_DIR/dn.conf}"
+SITES_FILE="${DN_SITES_FILE:-$BASE_DIR/sites.json}"
+
+trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+expand_home_path() {
+  local p="$1"
+  if [[ "$p" == "~" ]]; then
+    printf '%s' "$HOME"
+  elif [[ "$p" == "~/"* ]]; then
+    printf '%s/%s' "$HOME" "${p#\~/}"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+CFG_OUT_DIR=""
+CFG_RETRIES=""
+CFG_CONNECTIONS=""
+CFG_SPLIT=""
+CFG_FORMAT=""
+CFG_AUDIO_FORMAT=""
+CFG_PLAYLIST=""
+CFG_SUBS=""
+CFG_COOKIES_FILE=""
+CFG_COOKIES_FROM_BROWSER=""
+CFG_PROXY=""
+CFG_SEEN_FILE=""
+CFG_DOWNLOAD_ARCHIVE=""
+
+load_dn_config() {
+  [[ -f "$DN_CONFIG_FILE" ]] || return 0
+  local line key value
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    [[ "$line" == *=* ]] || continue
+    key="$(trim_ws "${line%%=*}")"
+    value="$(trim_ws "${line#*=}")"
+    if [[ "$value" =~ ^\".*\"$ || "$value" =~ ^\'.*\'$ ]]; then
+      value="${value:1:${#value}-2}"
+    fi
+    case "$key" in
+      out_dir) CFG_OUT_DIR="$value" ;;
+      retries) CFG_RETRIES="$value" ;;
+      connections) CFG_CONNECTIONS="$value" ;;
+      split) CFG_SPLIT="$value" ;;
+      format) CFG_FORMAT="$value" ;;
+      audio_format) CFG_AUDIO_FORMAT="$value" ;;
+      playlist) CFG_PLAYLIST="$value" ;;
+      subs) CFG_SUBS="$value" ;;
+      cookies_file) CFG_COOKIES_FILE="$value" ;;
+      cookies_from_browser) CFG_COOKIES_FROM_BROWSER="$value" ;;
+      proxy) CFG_PROXY="$value" ;;
+      seen_file) CFG_SEEN_FILE="$value" ;;
+      download_archive) CFG_DOWNLOAD_ARCHIVE="$value" ;;
+    esac
+  done < "$DN_CONFIG_FILE"
+}
+
+load_dn_config
+
+OUT_DIR="$(expand_home_path "${DN_OUT_DIR:-${CFG_OUT_DIR:-$HOME/Downloads}}")"
+DN_RETRIES="${DN_RETRIES:-${CFG_RETRIES:-3}}"
+DN_CONNECTIONS="${DN_CONNECTIONS:-${CFG_CONNECTIONS:-8}}"
+DN_SPLIT="${DN_SPLIT:-${CFG_SPLIT:-8}}"
+DN_FORMAT="${DN_FORMAT:-${CFG_FORMAT:-bv*+ba/b}}"
+DN_AUDIO_FORMAT="${DN_AUDIO_FORMAT:-${CFG_AUDIO_FORMAT:-mp3}}"
+DN_PLAYLIST="${DN_PLAYLIST:-${CFG_PLAYLIST:-0}}"
+DN_SUBS="${DN_SUBS:-${CFG_SUBS:-0}}"
+DN_COOKIES_FILE="$(expand_home_path "${DN_COOKIES_FILE:-${CFG_COOKIES_FILE:-}}")"
+DN_COOKIES_FROM_BROWSER="${DN_COOKIES_FROM_BROWSER:-${CFG_COOKIES_FROM_BROWSER:-}}"
+DN_PROXY="${DN_PROXY:-${CFG_PROXY:-}}"
+DN_SEEN_FILE="$(expand_home_path "${DN_SEEN_FILE:-${CFG_SEEN_FILE:-}}")"
+DN_DOWNLOAD_ARCHIVE="$(expand_home_path "${DN_DOWNLOAD_ARCHIVE:-${CFG_DOWNLOAD_ARCHIVE:-}}")"
+
+[[ "$DN_RETRIES" =~ ^[0-9]+$ ]] || DN_RETRIES=3
+[[ "$DN_CONNECTIONS" =~ ^[1-9][0-9]*$ ]] || DN_CONNECTIONS=8
+[[ "$DN_SPLIT" =~ ^[1-9][0-9]*$ ]] || DN_SPLIT=8
+case "${DN_PLAYLIST,,}" in 1|true|yes|on) DN_PLAYLIST=1 ;; *) DN_PLAYLIST=0 ;; esac
+case "${DN_SUBS,,}" in 1|true|yes|on) DN_SUBS=1 ;; *) DN_SUBS=0 ;; esac
+
+mkdir -p "$SESSIONS_DIR" "$OUT_DIR"
+
+# ---------------- Per-site profiles + browser cookie helpers ----------------
+declare -gA SITE_PROFILE=()
+SITE_PROFILE_DOMAIN=""
+
+site_normalize_domain() {
+  local d="${1,,}"
+  d="${d#http://}"
+  d="${d#https://}"
+  d="${d%%/*}"
+  d="${d%%\?*}"
+  d="${d%%#*}"
+  if [[ "$d" == *@* ]]; then
+    d="${d##*@}"
+  fi
+  if [[ "$d" == \[* ]]; then
+    d="${d%]}"
+    d="${d#[}"
+  else
+    d="${d%%:*}"
+  fi
+  d="${d%.}"
+  d="${d#www.}"
+  printf '%s' "$d"
+}
+
+load_site_profile() {
+  SITE_PROFILE=()
+  SITE_PROFILE_DOMAIN=""
+  [[ -f "$SITES_FILE" && -r "$SITES_FILE" ]] || return 1
+  local host
+  host="$(site_normalize_domain "$1")"
+  [[ -n "$host" ]] || return 1
+  local out
+  out="$(python3 - "$SITES_FILE" "$host" <<'PY'
+import json
+import sys
+
+path, host = sys.argv[1], sys.argv[2].lower().strip()
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception:
+    sys.exit(0)
+if not isinstance(data, dict):
+    sys.exit(0)
+
+def norm(value):
+    value = str(value).strip().lower()
+    if "://" in value:
+        value = value.split("://", 1)[1]
+    value = value.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in value:
+        value = value.rsplit("@", 1)[1]
+    if value.startswith("["):
+        value = value.split("]", 1)[0].lstrip("[")
+    elif ":" in value:
+        value = value.split(":", 1)[0]
+    value = value.rstrip(".")
+    if value.startswith("www."):
+        value = value[4:]
+    return value
+
+host = norm(host)
+matches = []
+for key, value in data.items():
+    domain = norm(key)
+    if not domain or not isinstance(value, dict):
+        continue
+    if host == domain or host.endswith("." + domain):
+        matches.append((len(domain), domain, value))
+if not matches:
+    sys.exit(0)
+_, domain, values = max(matches, key=lambda item: item[0])
+print("__domain__\t" + domain)
+for key, val in values.items():
+    if isinstance(val, bool):
+        val = "1" if val else "0"
+    if val is None:
+        continue
+    text = str(val)
+    if "\n" in text or "\r" in text or "\t" in text:
+        continue
+    print(f"{key}\t{text}")
+PY
+)" || return 1
+  [[ -n "$out" ]] || return 1
+  local key val
+  while IFS=$'\t' read -r key val; do
+    [[ -n "$key" ]] || continue
+    if [[ "$key" == "__domain__" ]]; then
+      SITE_PROFILE_DOMAIN="$val"
+    else
+      SITE_PROFILE["$key"]="$val"
+    fi
+  done <<< "$out"
+  return 0
+}
+
+apply_site_profile_globals() {
+  load_site_profile "$1" || return 1
+  local key val
+  for key in out_dir format audio_format playlist subs cookies_file cookies_from_browser proxy retries; do
+    val="${SITE_PROFILE[$key]:-}"
+    [[ -n "$val" ]] || continue
+    case "$key" in
+      out_dir) OUT_DIR="$(expand_home_path "$val")" ;;
+      format) DN_FORMAT="$val" ;;
+      audio_format) DN_AUDIO_FORMAT="$val" ;;
+      playlist) DN_PLAYLIST="$val" ;;
+      subs) DN_SUBS="$val" ;;
+      cookies_file)
+        DN_COOKIES_FILE="$(expand_home_path "$val")"
+        DN_COOKIES_FROM_BROWSER=""
+        ;;
+      cookies_from_browser)
+        DN_COOKIES_FROM_BROWSER="$val"
+        DN_COOKIES_FILE=""
+        ;;
+      proxy) DN_PROXY="$val" ;;
+      retries) [[ "$val" =~ ^[0-9]+$ ]] && DN_RETRIES="$val" ;;
+    esac
+  done
+  return 0
+}
+
+apply_site_profile_job() {
+  load_site_profile "$1" || return 1
+  local val
+  if [[ "${JOB_OUT_SET:-0}" == "0" && -n "${SITE_PROFILE[out_dir]:-}" ]]; then
+    JOB_OUT_DIR="$(expand_home_path "${SITE_PROFILE[out_dir]}")"
+  fi
+  if [[ "${JOB_FORMAT_SET:-0}" == "0" && -n "${SITE_PROFILE[format]:-}" ]]; then
+    JOB_FORMAT="${SITE_PROFILE[format]}"
+  fi
+  if [[ "${JOB_AUDIO_FORMAT_SET:-0}" == "0" && -n "${SITE_PROFILE[audio_format]:-}" ]]; then
+    JOB_AUDIO_FORMAT="${SITE_PROFILE[audio_format]}"
+  fi
+  if [[ "${JOB_PLAYLIST_SET:-0}" == "0" && -n "${SITE_PROFILE[playlist]:-}" ]]; then
+    JOB_PLAYLIST="${SITE_PROFILE[playlist]}"
+  fi
+  if [[ "${JOB_SUBS_SET:-0}" == "0" && -n "${SITE_PROFILE[subs]:-}" ]]; then
+    JOB_SUBS="${SITE_PROFILE[subs]}"
+  fi
+  if [[ "${JOB_COOKIES_SET:-0}" == "0" && "${JOB_BROWSER_SET:-0}" == "0" ]]; then
+    val="${SITE_PROFILE[cookies_file]:-}"
+    if [[ -n "$val" ]]; then
+      JOB_COOKIES="$(expand_home_path "$val")"
+      JOB_COOKIES_BROWSER=""
+    fi
+    val="${SITE_PROFILE[cookies_from_browser]:-}"
+    if [[ -n "$val" ]]; then
+      JOB_COOKIES_BROWSER="$val"
+      JOB_COOKIES=""
+    fi
+  fi
+  if [[ "${JOB_PROXY_SET:-0}" == "0" && -n "${SITE_PROFILE[proxy]:-}" ]]; then
+    JOB_PROXY="${SITE_PROFILE[proxy]}"
+  fi
+  if [[ "${JOB_RETRIES_SET:-0}" == "0" && -n "${SITE_PROFILE[retries]:-}" && "${SITE_PROFILE[retries]}" =~ ^[0-9]+$ ]]; then
+    JOB_RETRIES="${SITE_PROFILE[retries]}"
+  fi
+  return 0
+}
+
+resolve_cookie_browser_spec() {
+  local spec="$1" b
+  if [[ "$spec" == "auto" ]]; then
+    for b in firefox chrome chromium brave edge; do
+      if has_browser_cookie_db "$b"; then
+        printf '%s' "$b"
+        return 0
+      fi
+    done
+    return 1
+  fi
+  printf '%s' "$spec"
+  return 0
+}
+
+append_global_ytdlp_auth_args() {
+  local -n _ga_out="$1"
+  local spec
+  if [[ -n "${DN_COOKIES_FILE:-}" && -f "$DN_COOKIES_FILE" ]]; then
+    _ga_out+=(--cookies "$DN_COOKIES_FILE")
+  fi
+  if [[ -n "${DN_COOKIES_FROM_BROWSER:-}" ]]; then
+    if spec="$(resolve_cookie_browser_spec "$DN_COOKIES_FROM_BROWSER")"; then
+      _ga_out+=(--cookies-from-browser "$spec")
+    fi
+  fi
+  if [[ -n "${DN_PROXY:-}" ]]; then
+    _ga_out+=(--proxy "$DN_PROXY")
+  fi
+}
+
+# ---------------- Language / Localization ----------------
+UI_LANG="ar"
+
+load_lang() {
+  if [[ -f "$LANG_FILE" ]]; then
+    local val
+    val="$(tr -d '[:space:]' < "$LANG_FILE" 2>/dev/null || true)"
+    case "${val,,}" in
+      en|english) UI_LANG="en" ;;
+      *) UI_LANG="ar" ;;
+    esac
+  else
+    UI_LANG="ar"
+  fi
+}
+
+choose_lang_prompt() {
+  echo "Choose language / اختر اللغة:"
+  echo "  1) العربية (Arabic)"
+  echo "  2) English"
+  read -r -p "> " lchoice
+  case "${lchoice,,}" in
+    2|en|english)
+      UI_LANG="en"
+      printf 'en\n' > "$LANG_FILE"
+      echo "Language saved: English (change anytime with: dn lang)"
+      ;;
+    *)
+      UI_LANG="ar"
+      printf 'ar\n' > "$LANG_FILE"
+      echo "تم حفظ اللغة: العربية (يمكنك تغييرها في أي وقت عبر: dn lang)"
+      ;;
+  esac
+}
+
+ensure_lang() {
+  if [[ ! -f "$LANG_FILE" ]]; then
+    if [[ -t 0 ]]; then
+      choose_lang_prompt
+      echo ""
+    else
+      UI_LANG="ar"
+    fi
+  else
+    load_lang
+  fi
+}
+
+t() {
+  local ar="$1"
+  local en="$2"
+  if [[ "$UI_LANG" == "en" ]]; then
+    printf '%s' "$en"
+  else
+    printf '%s' "$ar"
+  fi
+}
+
+usage() {
+  if [[ "$UI_LANG" == "en" ]]; then
+    cat <<'USAGE'
+Command: dn (all features are subcommands of this single command)
+Commands:
+  dn "<url>"              Auto-detect any site/file/torrent and start download
+  dn "<anime name>"       Search Cinemana by name and download episodes
+  dn --fresh "<url>"      Start a new session immediately without prompting
+  dn video "<url>" [fmt]  Download a single video (any yt-dlp supported site)
+  dn audio "<url>"        Extract audio only (mp3) from a single video
+  dn file "<url>"... [-o DIR]
+                          Download one or more arbitrary files (any file type)
+  dn get "<url>" [opts]   One-shot non-interactive download (auto: file/video/audio/site/git/torrent)
+  dn "<url>" --audio      Same as dn get: flags after a URL merge into one-shot mode (--video, -f, -o, --cookies-from-browser, --json, --dry-run)
+  dn --audio "<url>"      Flags before a URL are also accepted (dn get merged into dn)
+  dn spotify "<url|query>" [--video|--audio] [--list] [-o DIR] [-q 1080]
+                          Spotify metadata -> YouTube audio or video+audio (public links, no account needed)
+  dn batch [opts] [url...]
+                          Download many URLs from args/files with skip list, retries and JSON report
+  dn info "<url>" [--json]
+                          Show file/video metadata without downloading
+  dn config [show|get|set|unset|path] [--json]
+                          View or edit dn settings
+  dn config site [list|show|set|unset|path] [--json]
+                          Per-site profiles (cookies/format/out_dir/audio_format/proxy/retries)
+  dn doctor [--json] [--no-network]
+                          Check tools, config, permissions, helpers, cookie stores, site profiles, Spotify, internet
+  dn start down           Resume an incomplete session with integrity check
+  dn list                 Show pending sessions
+  dn rm <num|range|all>   Remove a session, range (e.g. 2-4), or all
+  dn clean [--dry-run]    Remove empty or broken sessions
+  dn site "<url>"         Mirror a website offline with wget
+  dn drm "<url>" [opts]   Download a Widevine DRM video (opts are passed to dn-drm)
+  dn udemy "<url>"        Download a Udemy course (paid courses included)
+  dn cn "<url>"           Download Cinemana anime/series (quality + episodes)
+  dn sr "<query|url>"     High-recall course search (100+ query candidates)
+  dn update [yt-dlp|drm|spotify|all] [nightly]
+                          Update yt-dlp and/or pywidevine (DRM support)
+  dn lang [ar|en]         Change interface language
+USAGE
+  else
+    cat <<'USAGE'
+أوامر الأداة (الأمر الوحيد: dn وكل المزايا أوامر فرعية تحته):
+  dn "<رابط>"            اكتشاف تلقائي لأي موقع/ملف/تورنت ثم بدء التحميل
+  dn "<اسم أنمي>"        البحث في Cinemana بالاسم وتحميل الحلقات
+  dn --fresh "<رابط>"    بدء جلسة جديدة فوراً دون سؤال
+  dn video "<رابط>" [صيغة]
+                          تحميل فيديو واحد (أي موقع يدعمه yt-dlp)
+  dn audio "<رابط>"      استخراج الصوت فقط (mp3) من فيديو واحد
+  dn file "<رابط>"... [-o مجلد]
+                          تحميل ملف أو أكثر بأي نوع (مستندات، صور، أرشيفات...)
+  dn get "<رابط>" [خيارات]
+                          تحميل فوري بدون أسئلة (يكتشف: ملف/فيديو/صوت/موقع/git/تورنت)
+  dn "<رابط>" --audio    نفس dn get: الخيارات بعد الرابط تندمج في وضع التحميل الفوري (--video, -f, -o, --cookies-from-browser, --json, --dry-run)
+  dn --audio "<رابط>"    الخيارات قبل الرابط مقبولة أيضاً (dn get مدمج داخل dn)
+  dn spotify "<رابط|اسم>" [--video|--audio] [--list] [-o مجلد] [-q 1080]
+                          ميتاداتا Spotify ثم صوت أو فيديو+صوت من YouTube (روابط عامة بلا حساب)
+  dn batch [خيارات] [روابط...]
+                          تحميل روابط كثيرة من الوسائط/الملفات مع تخطي المكرر وإعادة المحاولة وتقرير JSON
+  dn info "<رابط>" [--json]
+                          عرض بيانات ملف/فيديو دون تحميل
+  dn config [show|get|set|unset|path] [--json]
+                          عرض أو تعديل إعدادات dn
+  dn config site [list|show|set|unset|path] [--json]
+                          ملفات تعريف لكل موقع (كوكيز/جودة/مجلد/صيغة صوت/بروكسي/محاولات)
+  dn doctor [--json] [--no-network]
+                          فحص الأدوات والإعدادات والصلاحيات والمكوّنات وكوكيز المتصفح وملفات المواقع وSpotify والإنترنت
+  dn start down           استئناف جلسة غير مكتملة مع التحقق من الملفات المحفوظة
+  dn list                 عرض الجلسات في حالة الانتظار
+  dn rm <رقم|نطاق|all>    حذف جلسة، نطاق (مثال: 2-4)، أو الكل (all)
+  dn clean [--dry-run]    حذف الجلسات الفارغة أو التالفة
+  dn site "<رابط موقع>"  نسخ موقع أوفلاين عبر wget
+  dn drm "<رابط>" [خيارات]
+                          تحميل فيديو محمي بـ Widevine DRM (الخيارات تُمرَّر إلى dn-drm)
+  dn udemy "<رابط>"       تحميل دورة Udemy كاملة (بما فيها الدورات المدفوعة)
+  dn cn "<رابط>"          تحميل أنمي/مسلسلات Cinemana (بجودة وحلقات محددة)
+  dn sr "<اسم|رابط>"      بحث قوي عن الدورات (+100 احتمال مع تحسين الترتيب)
+  dn update [yt-dlp|drm|spotify|all] [nightly]
+                          تحديث yt-dlp و/أو pywidevine (دعم DRM)
+  dn lang [ar|en]         تغيير لغة الأداة
+USAGE
+  fi
+}
+
+sanitize_url() {
+  local u="$1"
+  u="${u#"${u%%[![:space:]]*}"}"
+  u="${u%"${u##*[![:space:]]}"}"
+  if [[ "$u" == *"]("* && "$u" == *")" ]]; then
+    u="${u#*](}"
+    u="${u%)}"
+  fi
+  u="${u#[}"
+  u="${u%]}"
+  u="${u#<}"
+  u="${u#>}"
+  u="${u#"${u%%[![:space:]]*}"}"
+  u="${u%"${u##*[![:space:]]}"}"
+  printf '%s' "$u"
+}
+
+truncate_url() {
+  local s="$1"
+  local max_len="${2:-127}"
+  if (( ${#s} > max_len )); then
+    printf '%s...' "${s:0:$((max_len - 3))}"
+  else
+    printf '%s' "$s"
+  fi
+}
+
+hash_id() {
+  printf '%s' "$1" | sha256sum | awk '{print substr($1,1,12)}'
+}
+
+new_unique_sid() {
+  local target="$1"
+  hash_id "${target}-$(date +%s)-$$-${RANDOM}"
+}
+
+is_direct_file_url() {
+  local u="${1%%[?#]*}"
+  local b="${u##*/}"
+  [[ "$b" == *.* ]] || return 1
+  case "${b##*.}" in
+    [Tt][Xx][Tt]|7[Zz]|apk|avi|bin|bz2|csv|deb|dmg|doc|docx|epub|exe|flac|gif|gz|img|iso|jpeg|jpg|json|m4a|m4v|mkv|mov|mp3|mp4|mpeg|mpg|odt|ogg|opus|pdf|png|ppt|pptx|rar|rpm|tar|tgz|tif|tiff|ts|wav|webm|webp|wmv|xls|xlsx|xz|zip|zst)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+detect_kind() {
+  local lu="${1,,}"
+  if [[ "$lu" =~ udemy\.com/courses?/[^/?#]+ ]]; then
+    echo "udemy"
+  elif [[ "$lu" =~ cinemana\.shabakaty\.(com|cc) ]]; then
+    echo "cn"
+  elif [[ "$lu" =~ ^spotify:(track|album|playlist): ]] || [[ "$lu" =~ (open|music)\.spotify\.com/(intl-[a-z-]+/)?(track|album|playlist)/ ]]; then
+    echo "spotify"
+  elif [[ "$lu" =~ (youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|twitch\.tv|soundcloud\.com|bandcamp\.com|tiktok\.com|instagram\.com|facebook\.com/(watch|reel)|twitter\.com/.+/status|x\.com/.+/status|reddit\.com/.+/video|v\.redd\.it|streamable\.com|rumble\.com|bitchute\.com|odysee\.com|pinterest\.com/pin|vk\.com/video|ok\.ru/video|rutube\.ru/video|bilibili\.com/video|nicovideo\.jp/watch|archive\.org/details|pornhub\.com|youporn\.com|redtube\.com|xnxx\.com|xvideos\.com|spankbang\.com|eporner\.com|xhamster\.com|porn\.com|thisvid\.com) ]]; then
+    echo "yt"
+  elif [[ "$lu" =~ \.git($|\?) || "$lu" =~ ^https?://github\.com/[^/]+/[^/]+/?$ ]]; then
+    echo "git"
+  elif [[ "$lu" =~ ^https?://github\.com/[^/]+/[^/]+/tree/ ]]; then
+    echo "folder"
+  elif [[ "$lu" =~ ^magnet: || "$lu" =~ \.torrent($|\?) ]]; then
+    echo "torrent"
+  elif [[ "$lu" == *abwaab.com* && ( "$lu" =~ lesson/[0-9]+ || "$lu" =~ lesson=[0-9]+ ) ]]; then
+    echo "drm"
+  elif [[ "$lu" =~ ^https?://.*/$ ]]; then
+    echo "folder"
+  elif [[ "$lu" =~ ^https?:// && ! "$lu" =~ ^magnet: ]]; then
+    if is_direct_file_url "$lu"; then
+      echo "direct"
+    else
+      echo "web"
+    fi
+  else
+    echo "direct"
+  fi
+}
+
+get_ytdlp_bin() {
+  if [[ -x "$HOME/.local/bin/yt-dlp" ]]; then
+    printf '%s' "$HOME/.local/bin/yt-dlp"
+  elif command -v yt-dlp >/dev/null 2>&1; then
+    printf '%s' "yt-dlp"
+  else
+    return 1
+  fi
+}
+
+# Detect available JS runtime for yt-dlp (deno -> node -> bun) to eliminate warnings
+get_yt_js_args() {
+  local -n _out="$1"
+  _out=()
+  if [[ -x "$HOME/.deno/bin/deno" ]]; then
+    export PATH="$HOME/.deno/bin:$PATH"
+  fi
+  if command -v deno >/dev/null 2>&1; then
+    _out+=(--js-runtimes deno --remote-components ejs:github)
+  elif command -v node >/dev/null 2>&1; then
+    _out+=(--js-runtimes node --remote-components ejs:github)
+  elif command -v bun >/dev/null 2>&1; then
+    _out+=(--js-runtimes bun --remote-components ejs:github)
+  fi
+}
+
+find_plugin_dir() {
+  local cand
+  for cand in "${DN_PLUGIN_DIR:-}" "$SCRIPT_DIR/../plugins" "/usr/local/share/dn-cli/plugins" "$HOME/.local/share/dn-cli/plugins"; do
+    if [[ -n "$cand" && -d "$cand" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+get_yt_plugin_args() {
+  local -n _plugin_args_out="$1"
+  _plugin_args_out=()
+  local plugin_dir
+  if plugin_dir="$(find_plugin_dir)"; then
+    _plugin_args_out=(--plugin-dirs "$plugin_dir")
+  fi
+}
+
+has_browser_cookie_db() {
+  local browser="$1" pattern
+  local -a patterns=()
+  case "$browser" in
+    firefox)
+      patterns=(
+        "$HOME/.mozilla/firefox"/*/cookies.sqlite
+        "$HOME/snap/firefox/common/.mozilla/firefox"/*/cookies.sqlite
+        "$HOME/.var/app/org.mozilla.firefox/.mozilla/firefox"/*/cookies.sqlite
+      )
+      ;;
+    chrome)
+      patterns=(
+        "$HOME/.config/google-chrome"/*/Cookies
+        "$HOME/.config/google-chrome-beta"/*/Cookies
+        "$HOME/.config/google-chrome-unstable"/*/Cookies
+      )
+      ;;
+    chromium)
+      patterns=(
+        "$HOME/.config/chromium"/*/Cookies
+        "$HOME/snap/chromium/common/chromium"/*/Cookies
+        "$HOME/.var/app/org.chromium.Chromium/config/chromium"/*/Cookies
+      )
+      ;;
+    brave)
+      patterns=(
+        "$HOME/.config/BraveSoftware/Brave-Browser"/*/Cookies
+        "$HOME/.config/BraveSoftware/Brave-Browser-Beta"/*/Cookies
+        "$HOME/snap/brave/common/.config/BraveSoftware/Brave-Browser"/*/Cookies
+      )
+      ;;
+    edge)
+      patterns=(
+        "$HOME/.config/microsoft-edge"/*/Cookies
+        "$HOME/.config/microsoft-edge-beta"/*/Cookies
+      )
+      ;;
+  esac
+  for pattern in "${patterns[@]}"; do
+    compgen -G "$pattern" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
+run_ytdlp_clean() {
+  local ytdlp_bin="$1"
+  shift
+  local -a js_args=()
+  get_yt_js_args js_args
+  local -a plugin_args=()
+  get_yt_plugin_args plugin_args
+  if (( ${#js_args[@]} > 0 || ${#plugin_args[@]} > 0 )); then
+    "$ytdlp_bin" "${plugin_args[@]}" "${js_args[@]}" "$@"
+  else
+    "$ytdlp_bin" "$@" 2> >(grep -v "No supported JavaScript runtime could be found" >&2)
+  fi
+}
+
+dn_helper_path() {
+  local name="$1" cand
+  for cand in "$SCRIPT_DIR/$name" "$SCRIPT_DIR/../share/dn-cli/bin/$name" "$LIBEXEC_DIR/$name" "$USER_LIBEXEC_DIR/$name" "/usr/local/bin/$name"; do
+    if [[ -x "$cand" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  if command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"
+    return 0
+  fi
+  return 1
+}
+
+get_dn_drm_bin() {
+  dn_helper_path dn-drm
+}
+
+get_dn_udemy_bin() {
+  dn_helper_path dn-udemy
+}
+
+get_dn_cn_bin() {
+  dn_helper_path dn-cn
+}
+
+get_dn_sr_bin() {
+  if dn_helper_path dn-sr; then
+    return 0
+  fi
+  dn_helper_path dn-coure
+}
+
+get_dn_proxy_bin() {
+  dn_helper_path dn-proxy
+}
+
+auto_proxy_enabled() {
+  case "${DN_AUTO_PROXY:-1}" in
+    0|false|no|off) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+is_geo_blocked_url() {
+  local host
+  host="$(site_normalize_domain "$1")"
+  case "$host" in
+    pornhub.com|*.pornhub.com|thisvid.com|*.thisvid.com|youporn.com|*.youporn.com|redtube.com|*.redtube.com|xnxx.com|*.xnxx.com|xvideos.com|*.xvideos.com|spankbang.com|*.spankbang.com|eporner.com|*.eporner.com|xhamster.com|*.xhamster.com|porn.com|*.porn.com)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+url_host_is_public() {
+  local host
+  host="$(site_normalize_domain "$1")"
+  case "$host" in
+    ""|localhost|*.localhost|127.*|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|::1|*.local|*.invalid)
+      return 1
+      ;;
+  esac
+  return 0
+}
+
+resolve_auto_proxy() {
+  local url="$1" cookies="${2:-}" browser="${3:-}" exclude="${4:-}" extra_mode="${5:-}"
+  local pbin="" ytdlp_bin="" result="" rc=0
+  if ! pbin="$(get_dn_proxy_bin)"; then
+    return 1
+  fi
+  local -a pargs=(find --url "$url")
+  if [[ -n "$cookies" ]]; then
+    pargs+=(--cookies "$cookies")
+  fi
+  if [[ -n "$browser" ]]; then
+    pargs+=(--cookies-from-browser "$browser")
+  fi
+  if [[ -n "$exclude" ]]; then
+    pargs+=(--exclude "$exclude")
+  fi
+  if [[ "$extra_mode" == "no-direct" ]]; then
+    pargs+=(--no-direct)
+  fi
+  if ytdlp_bin="$(get_ytdlp_bin 2>/dev/null)"; then
+    pargs+=(--ytdlp-bin "$ytdlp_bin")
+  fi
+  result="$("$pbin" "${pargs[@]}")" || rc=$?
+  if (( rc != 0 )); then
+    return "$rc"
+  fi
+  printf '%s' "$result"
+}
+
+run_ytdlp_job_with_proxy_retry() {
+  local ytdlp_bin="$1" url="$2" explicit_proxy="$3" auto_active="$4" cookies="$5" browser="$6"
+  local -n _yt_retry_args="$7"
+  local rc=0 resolved="" exclusion="" active="$auto_active" attempt=0
+  run_ytdlp_clean "$ytdlp_bin" "${_yt_retry_args[@]}" -- "$url" || rc=$?
+  if (( rc == 0 )); then
+    return 0
+  fi
+  if (( explicit_proxy == 1 )) || ! auto_proxy_enabled || ! url_host_is_public "$url"; then
+    return "$rc"
+  fi
+  while (( attempt < 2 )); do
+    exclusion=""
+    if (( active == 1 )) && [[ -n "$JOB_PROXY" ]]; then
+      exclusion="$JOB_PROXY"
+    fi
+    if ! resolved="$(resolve_auto_proxy "$url" "$cookies" "$browser" "$exclusion" "no-direct")"; then
+      break
+    fi
+    if [[ "$resolved" == "DIRECT" || -z "$resolved" ]]; then
+      break
+    fi
+    echo "$(t 'إعادة المحاولة عبر بروكسي تلقائي بديل...' 'Retrying via a different auto proxy...') $resolved" >&2
+    local -a attempt_args=("${_yt_retry_args[@]}" --proxy "$resolved")
+    rc=0
+    run_ytdlp_clean "$ytdlp_bin" "${attempt_args[@]}" -- "$url" || rc=$?
+    JOB_PROXY="$resolved"
+    active=1
+    if (( rc == 0 )); then
+      JOB_PROXY="$resolved"
+      return 0
+    fi
+    attempt=$((attempt + 1))
+  done
+  return "$rc"
+}
+
+run_session_ytdlp_with_retry() {
+  local ytdlp_bin="$1" url="$2" explicit_proxy="$3" auto_active="$4"
+  shift 4
+  local -a args=("$@")
+  local rc=0
+  run_ytdlp_clean "$ytdlp_bin" "${args[@]}" -- "$url" || rc=$?
+  if (( rc == 0 )); then
+    return 0
+  fi
+  if (( explicit_proxy == 1 )) || ! auto_proxy_enabled || ! url_host_is_public "$url"; then
+    return "$rc"
+  fi
+  local cookie_file="${DN_COOKIES_FILE:-}" browser="" attempt=0 resolved="" exclusion="" active="$auto_active"
+  if [[ -n "${DN_COOKIES_FROM_BROWSER:-}" ]]; then
+    browser="$(resolve_cookie_browser_spec "$DN_COOKIES_FROM_BROWSER" 2>/dev/null || true)"
+  fi
+  while (( attempt < 2 )); do
+    exclusion=""
+    if (( active == 1 )) && [[ -n "${DN_PROXY:-}" ]]; then
+      exclusion="$DN_PROXY"
+    fi
+    if ! resolved="$(resolve_auto_proxy "$url" "$cookie_file" "$browser" "$exclusion" "no-direct")"; then
+      break
+    fi
+    if [[ "$resolved" == "DIRECT" || -z "$resolved" ]]; then
+      break
+    fi
+    echo "$(t 'تعذّر التحميل — إعادة المحاولة عبر بروكسي تلقائي بديل...' 'Download failed — retrying via a different auto proxy...') $resolved" >&2
+    local -a attempt_args=("${args[@]}" --proxy "$resolved")
+    rc=0
+    run_ytdlp_clean "$ytdlp_bin" "${attempt_args[@]}" -- "$url" || rc=$?
+    DN_PROXY="$resolved"
+    active=1
+    if (( rc == 0 )); then
+      return 0
+    fi
+    attempt=$((attempt + 1))
+  done
+  return "$rc"
+}
+
+yt_url_has_drm() {
+  local target="$1"
+  shift
+  local ytdlp_bin
+  ytdlp_bin="$(get_ytdlp_bin)" || return 1
+  local -a js_args=()
+  get_yt_js_args js_args
+  local -a plugin_args=()
+  get_yt_plugin_args plugin_args
+  local -a cmd=("$ytdlp_bin")
+  (( ${#js_args[@]} > 0 )) && cmd+=("${js_args[@]}")
+  (( ${#plugin_args[@]} > 0 )) && cmd+=("${plugin_args[@]}")
+  cmd+=(--allow-unplayable-formats --skip-download --simulate --playlist-items 1 -J)
+  if (( $# > 0 )); then
+    cmd+=("$@")
+  fi
+  cmd+=(-- "$target")
+  local json
+  json="$("${cmd[@]}" 2>/dev/null)" || return 1
+  [[ -n "$json" ]] || return 1
+  python3 -c '
+import json, sys
+def scan(obj):
+    if isinstance(obj, list):
+        return any(scan(item) for item in obj)
+    if not isinstance(obj, dict):
+        return False
+    for key in ("_has_drm", "has_drm"):
+        value = obj.get(key)
+        if value and value != "no":
+            return True
+    for key in ("formats", "entries", "requested_formats", "requested_downloads"):
+        value = obj.get(key)
+        if isinstance(value, (list, dict)) and scan(value):
+            return True
+    return False
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+sys.exit(0 if scan(data) else 1)
+' <<<"$json"
+}
+
+run_dn_drm() {
+  local sdir="$1"
+  local target="$2"
+  local fmt="${3:-}"
+  shift 3
+  local drm_bin
+  if ! drm_bin="$(get_dn_drm_bin)"; then
+    echo "$(t 'خطأ: لم يتم العثور على المكوّن الداخلي dn-drm. شغّل ./install.sh لتثبيته.' 'Error: internal helper dn-drm not found. Run ./install.sh to install it.')" >&2
+    return 1
+  fi
+  local -a drm_args=(
+    --output-dir "$OUT_DIR"
+    --work-dir "$sdir/work"
+    --list-out "$sdir/output_paths"
+  )
+  [[ -f "$DRM_CONFIG" ]] && drm_args+=(--config "$DRM_CONFIG")
+  local ytdlp_bin
+  if ytdlp_bin="$(get_ytdlp_bin)"; then
+    drm_args+=(--yt-dlp "$ytdlp_bin")
+  fi
+  if [[ "${target,,}" == *abwaab.com* ]]; then
+    local has_cookie_arg=0 cookie_browser=""
+    local a
+    for a in "$@"; do
+      [[ "$a" == --cookies* ]] && has_cookie_arg=1
+    done
+    if (( has_cookie_arg == 0 )); then
+      for cookie_browser in firefox chrome chromium brave edge; do
+        if has_browser_cookie_db "$cookie_browser"; then
+          drm_args+=(--cookies-from-browser "$cookie_browser")
+          break
+        fi
+      done
+    fi
+  fi
+  [[ -n "$fmt" ]] && drm_args+=(--format "$fmt")
+  if (( $# > 0 )); then
+    drm_args+=("$@")
+  fi
+  echo "$(t 'بدء تحميل DRM عبر dn-drm...' 'Starting DRM download via dn-drm...')"
+  local plugin_dir
+  if plugin_dir="$(find_plugin_dir)"; then
+    DN_YTDLP_PLUGIN_DIRS="$plugin_dir" "$drm_bin" "${drm_args[@]}" -- "$target"
+  else
+    "$drm_bin" "${drm_args[@]}" -- "$target"
+  fi
+}
+
+update_ytdlp_bin() {
+  local channel="${1:-stable}"
+  local url
+  if [[ "$channel" == "nightly" ]]; then
+    url="https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp"
+  else
+    url="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+  fi
+  mkdir -p "$HOME/.local/bin"
+  local tmp
+  tmp="$(mktemp)"
+  echo "$(t 'تنزيل yt-dlp...' 'Downloading yt-dlp...') ($channel)"
+  if command -v curl >/dev/null 2>&1; then
+    if ! curl -fL --retry 3 --connect-timeout 20 "$url" -o "$tmp"; then
+      rm -f "$tmp"
+      return 1
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if ! wget -qO "$tmp" "$url"; then
+      rm -f "$tmp"
+      return 1
+    fi
+  else
+    echo "$(t 'خطأ: يلزم وجود curl أو wget لتنزيل yt-dlp.' 'Error: curl or wget is required to download yt-dlp.')" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! python3 "$tmp" --version >/dev/null 2>&1; then
+    echo "$(t 'خطأ: الملف المنزّل لـ yt-dlp غير صالح.' 'Error: downloaded yt-dlp is invalid.')" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod +x "$tmp"
+  mv -f "$tmp" "$HOME/.local/bin/yt-dlp"
+  hash -r 2>/dev/null || true
+  echo "$(t 'تم تحديث yt-dlp:' 'yt-dlp updated:') $("$HOME/.local/bin/yt-dlp" --version)"
+}
+
+update_pywidevine() {
+  local venv="$DRM_VENV_DIR"
+  echo "$(t 'تثبيت/تحديث pywidevine في:' 'Installing/updating pywidevine in:') $venv"
+  mkdir -p "$(dirname "$venv")"
+  if ! python3 -m venv "$venv" >/dev/null 2>&1; then
+    echo "$(t 'خطأ: تعذّر إنشاء بيئة Python. ثبّت python3-venv ثم أعد المحاولة.' 'Error: failed to create Python venv. Install python3-venv and retry.')" >&2
+    return 1
+  fi
+  if ! "$venv/bin/python" -m pip install --upgrade pip >/dev/null 2>&1; then
+    echo "$(t 'تحذير: تعذّر تحديث pip، سيتم المتابعة.' 'Warning: failed to upgrade pip, continuing.')" >&2
+  fi
+  if ! "$venv/bin/python" -m pip install --upgrade pywidevine; then
+    echo "$(t 'خطأ: فشل تثبيت pywidevine.' 'Error: pywidevine installation failed.')" >&2
+    return 1
+  fi
+  echo "$(t 'pywidevine جاهز، الإصدار:' 'pywidevine ready, version:') $("$venv/bin/python" -c 'import importlib.metadata as m; print(m.version("pywidevine"))')"
+}
+
+get_session_dirs() {
+  local -n _session_dirs_out="$1"
+  _session_dirs_out=()
+  local ng_set=0
+  shopt -q nullglob && ng_set=1 || true
+  shopt -s nullglob
+  local d
+  for d in "$SESSIONS_DIR"/*; do
+    [[ -f "$d/meta" ]] && _session_dirs_out+=("$d")
+  done
+  (( ng_set == 0 )) && shopt -u nullglob || true
+}
+
+save_meta() {
+  local sdir="$1"
+  local kind="$2"
+  local target="$3"
+  local ts="$4"
+  local extra="${5:-}"
+  printf '%s\n%s\n%s\n%s\n' "$kind" "$target" "$ts" "$extra" > "$sdir/meta"
+}
+
+mark_session_done() {
+  local sid="$1"
+  rm -rf -- "${SESSIONS_DIR:?}/${sid:?}"
+  if [[ -f "$LATEST_FILE" && "$(cat "$LATEST_FILE" 2>/dev/null || true)" == "$sid" ]]; then
+    rm -f "$LATEST_FILE"
+  fi
+  echo "$(t 'اكتمل التحميل وتمت إزالته من قائمة الانتظار.' 'Download completed and removed from pending list.')"
+  list_sessions
+}
+
+# ---------------- Video Format Inspection (Simple / Advanced) ----------------
+inspect_video_formats() {
+  local target="$1"
+  local ytdlp_bin
+  if ! ytdlp_bin="$(get_ytdlp_bin)"; then
+    echo "$(t 'خطأ: لم يتم العثور على yt-dlp.' 'Error: yt-dlp not found.')" >&2
+    return 1
+  fi
+
+  local -a inspect_common=()
+  append_global_ytdlp_auth_args inspect_common
+
+  echo "$(t 'اختر وضع عرض الدقات:' 'Choose format list mode:')"
+  echo "  1) $(t 'بسيط (يعرض الدقات المعروفة وID فقط)' 'Simple (common resolutions and ID only)')"
+  echo "  2) $(t 'متقدم (يعرض جميع الصيغ والتفاصيل)' 'Advanced (show all formats and details)')"
+  read -r -p "$(t 'اختيارك (1/2) [Enter=1]: ' 'Your choice (1/2) [Enter=1]: ')" view_mode
+  view_mode="${view_mode:-1}"
+
+  if [[ "$view_mode" == "2" ]]; then
+    echo "$(t 'جارٍ فحص جميع الصيغ المتاحة للفيديو (سيتم تنزيل الصورة والصوت معاً)...' 'Fetching all available formats (video + audio will be merged)...')"
+    run_ytdlp_clean "$ytdlp_bin" "${inspect_common[@]}" -F -- "$target" || true
+  else
+    echo "$(t 'جارٍ فحص الدقات المتاحة للفيديو (وضع بسيط - صورة وصوت معاً)...' 'Fetching common resolutions (simple mode - video + audio)...')"
+    local fmt_tmp
+    fmt_tmp="$(mktemp)"
+    run_ytdlp_clean "$ytdlp_bin" "${inspect_common[@]}" -F -- "$target" > "$fmt_tmp" 2>/dev/null || true
+    if [[ -s "$fmt_tmp" ]]; then
+      python3 - "$UI_LANG" "$fmt_tmp" <<'PY'
+import re, sys
+
+lang = sys.argv[1]
+with open(sys.argv[2], "r", encoding="utf-8", errors="replace") as f:
+    text = f.read()
+
+best_by_height = {}
+common_heights = {144, 240, 360, 480, 720, 1080, 1440, 2160, 4320}
+
+for line in text.splitlines():
+    s = line.strip()
+    if not s or s.startswith(("[", "ID", "─", "-")):
+        continue
+    if "audio only" in s or "storyboard" in s or "images" in s:
+        continue
+    m = re.match(r'^(\S+)\s+(\S+)\s+(\d+)x(\d+)', s)
+    if not m:
+        continue
+    fid, ext, w, h = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+    if h not in common_heights:
+        continue
+    size_m = re.search(r'(~?\s*\d+(?:\.\d+)?\s*(?:KiB|MiB|GiB|KB|MB|GB))', s)
+    size_str = size_m.group(1).strip() if size_m else "-"
+    is_https = "https" in s
+    is_mp4 = (ext == "mp4")
+    is_avc = "avc1" in s
+    score = (1 if is_https else 0, 1 if is_mp4 else 0, 1 if is_avc else 0)
+    prev = best_by_height.get(h)
+    if prev is None or score > prev[0]:
+        best_by_height[h] = (score, fid, ext, size_str, f"{w}x{h}")
+
+if not best_by_height:
+    if lang == "en":
+        print("No standard resolutions found. Try Advanced mode (2).")
+    else:
+        print("لم يتم العثور على دقات قياسية. جرّب الوضع المتقدم (2).")
+    sys.exit(0)
+
+if lang == "en":
+    print(f"{'RES':<8} {'ID':<8} {'EXT':<6} {'SIZE':<12} {'DIM'}")
+else:
+    print(f"{'الدقة':<8} {'ID':<8} {'الصيغة':<6} {'الحجم':<12} {'الأبعاد'}")
+print("-" * 46)
+for h in sorted(best_by_height):
+    _, fid, ext, size_str, dim = best_by_height[h]
+    print(f"{str(h)+'p':<8} {fid:<8} {ext:<6} {size_str:<12} {dim}")
+PY
+    else
+      echo "$(t 'تعذّر جلب القائمة، سيتم استخدام أفضل جودة تلقائياً عند الضغط على Enter.' 'Could not fetch list; press Enter to use best quality automatically.')"
+    fi
+    rm -f "$fmt_tmp"
+  fi
+
+  echo ""
+  read -r -p "$(t 'أدخل رقم الصيغة (ID) أو الدقة (مثال: 720 أو 1080) أو Enter لأفضل جودة (صورة+صوت): ' 'Enter format ID or resolution (e.g. 720 or 1080), or Enter for best (video+audio): ')" fmt_choice
+  fmt_choice="${fmt_choice//[[:space:]]/}"
+  if [[ -z "$fmt_choice" ]]; then
+    SELECTED_YT_FMT="bv*+ba/b"
+  elif [[ "$fmt_choice" =~ ^[0-9]+$ && "$fmt_choice" -ge 144 && "$fmt_choice" -le 4320 ]]; then
+    SELECTED_YT_FMT="bv*[height<=${fmt_choice}]+ba/b[height<=${fmt_choice}]/best"
+  elif [[ "$fmt_choice" == *"+"* ]]; then
+    SELECTED_YT_FMT="$fmt_choice"
+  else
+    SELECTED_YT_FMT="${fmt_choice}+ba/${fmt_choice}"
+  fi
+}
+
+# ---------------- Shared Range/Exclusion Selection ----------------
+prompt_selection_indices() {
+  local total="$1"
+  local -n _sel_out="$2"
+  _sel_out=()
+
+  echo ""
+  if [[ "$UI_LANG" == "en" ]]; then
+    echo "Selection tips:"
+    echo "  • Range with exclusion: 1-6 !4   or   1-6 -4   (downloads 1 to 6 except 4)"
+    echo "  • Exclude a range:      1-6 !2-3               (downloads 1, 4, 5, 6)"
+    echo "  • All with exclusion:   all !4,5               (or just !4 for all except 4)"
+    echo "  • Specific files:       1,3,5                  (or all for everything)"
+    echo ""
+    read -r -p "Select file numbers: " sel
+  else
+    echo "ملاحظة للاستخدام:"
+    echo "  • نطاق مع استثناء:  1-6 !4   أو   1-6 -4   (يحمّل 1 إلى 6 ويستثني 4)"
+    echo "  • استثناء نطاق:     1-6 !2-3               (يحمّل 1 و4 و5 و6)"
+    echo "  • الكل مع استثناء:  all !4,5               (أو فقط !4 لتحميل الكل ما عدا 4)"
+    echo "  • ملفات محددة:      1,3,5                  (أو all لتحميل الكل)"
+    echo ""
+    read -r -p "اختر أرقام الملفات: " sel
+  fi
+  sel="${sel,,}"
+  [[ -z "$sel" ]] && { echo "$(t 'تم الإلغاء.' 'Cancelled.')"; return 1; }
+
+  local sel_str
+  sel_str="$(python3 - "$sel" "$total" <<'PY'
+import re, sys
+
+expr = sys.argv[1].strip()
+total = int(sys.argv[2])
+
+expr = re.sub(r'([!-])\s+', r'\1', expr)
+expr = re.sub(r',\s*([!-])', r' \1', expr)
+groups = [g for g in re.split(r'\s+', expr) if g]
+
+included = set()
+excluded = set()
+
+def expand_part(part):
+    m = re.match(r'^(\d+)-(\d+)$', part)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > b:
+            a, b = b, a
+        return [k for k in range(a, b + 1) if 1 <= k <= total]
+    if re.match(r'^\d+$', part):
+        k = int(part)
+        return [k] if 1 <= k <= total else []
+    return []
+
+for g in groups:
+    is_excl = g.startswith('!') or g.startswith('-')
+    body = g[1:] if is_excl else g
+    target = excluded if is_excl else included
+    for item in body.split(','):
+        item = item.strip()
+        if not item:
+            continue
+        if item == 'all':
+            target.update(range(1, total + 1))
+        else:
+            target.update(expand_part(item))
+
+if not included and excluded:
+    included.update(range(1, total + 1))
+
+final = sorted(included - excluded)
+print(' '.join(str(x) for x in final))
+PY
+)"
+  if [[ -n "$sel_str" ]]; then
+    read -r -a _sel_out <<< "$sel_str"
+  fi
+
+  if [[ "${#_sel_out[@]}" -eq 0 ]]; then
+    echo "$(t 'لم يتم اختيار ملفات.' 'No files selected.')"
+    return 1
+  fi
+
+  echo "$(t 'الملفات المختارة للتحميل:' 'Selected files for download:') ${_sel_out[*]}"
+  return 0
+}
+
+inspect_and_select_torrent() {
+  local target="$1"
+  local sdir="$2"
+  local torrent_file="$sdir/meta.torrent"
+  local sel_file="$sdir/torrent_selection"
+
+  if [[ -s "$sel_file" ]]; then
+    echo "$(t 'تم العثور على اختيار ملفات تورنت سابق — سيتم الاستكمال دون سؤال.' 'Saved torrent selection found — resuming without prompting.')"
+    return 0
+  fi
+
+  if [[ ! -s "$torrent_file" ]]; then
+    if [[ -f "$target" ]]; then
+      cp -- "$target" "$torrent_file"
+    elif [[ "${target,,}" =~ ^magnet: ]]; then
+      echo "$(t 'جارٍ جلب بيانات التورنت (metadata) لعرض الملفات قبل التحميل...' 'Fetching torrent metadata to list files before downloading...')"
+      local found_t
+      aria2c \
+        --bt-metadata-only=true \
+        --bt-save-metadata=true \
+        --enable-dht=true \
+        --enable-dht6=true \
+        --bt-enable-lpd=true \
+        --seed-time=0 \
+        --dir="$sdir" \
+        -- "$target" || true
+      found_t="$(find "$sdir" -maxdepth 1 -type f -name '*.torrent' -print | head -n 1 || true)"
+      if [[ -n "$found_t" && "$found_t" != "$torrent_file" ]]; then
+        mv -f "$found_t" "$torrent_file"
+      fi
+    else
+      echo "$(t 'جارٍ تنزيل ملف التورنت لعرض محتوياته...' 'Downloading torrent file to inspect contents...')"
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$target" -o "$torrent_file" || true
+      fi
+      if [[ ! -s "$torrent_file" ]] && command -v wget >/dev/null 2>&1; then
+        wget -qO "$torrent_file" -- "$target" || true
+      fi
+    fi
+  fi
+
+  if [[ ! -s "$torrent_file" ]]; then
+    echo "$(t 'خطأ: تعذّر جلب ملف التورنت لفحص الملفات.' 'Error: Failed to retrieve torrent metadata.')" >&2
+    return 1
+  fi
+
+  local parsed_file
+  parsed_file="$(mktemp)"
+  aria2c --show-files "$torrent_file" | python3 -c '
+import re, sys
+lines = sys.stdin.read().splitlines()
+idx = None
+path = None
+for line in lines:
+    s = line.strip()
+    m = re.match(r"^(\d+)\|(.*)$", s)
+    if m:
+        if idx is not None and path is not None:
+            print(f"{idx}\t{path}\t")
+        idx = m.group(1)
+        path = m.group(2).strip()
+    elif idx is not None and path is not None and s.startswith("|"):
+        size = s.lstrip("|").strip()
+        print(f"{idx}\t{path}\t{size}")
+        idx = None
+        path = None
+if idx is not None and path is not None:
+    print(f"{idx}\t{path}\t")
+' > "$parsed_file"
+
+  if [[ ! -s "$parsed_file" ]]; then
+    rm -f "$parsed_file"
+    echo "$(t 'لم يتم العثور على قائمة ملفات داخل ملف التورنت.' 'No files found inside torrent metadata.')" >&2
+    return 1
+  fi
+
+  local -a f_indices=()
+  local -a f_paths=()
+  local -a f_sizes=()
+  local f_index f_path f_size
+  while IFS=$'\t' read -r f_index f_path f_size; do
+    [[ -n "$f_index" ]] || continue
+    f_indices+=("$f_index")
+    f_paths+=("$f_path")
+    f_sizes+=("$f_size")
+  done < "$parsed_file"
+  rm -f "$parsed_file"
+
+  echo "$(t 'محتوى ملف التورنت:' 'Torrent contents:')"
+  local i
+  for (( i = 0; i < ${#f_indices[@]}; i++ )); do
+    if [[ -n "${f_sizes[$i]}" ]]; then
+      printf '  %d) %s  (%s)\n' "$((i + 1))" "${f_paths[$i]}" "${f_sizes[$i]}"
+    else
+      printf '  %d) %s\n' "$((i + 1))" "${f_paths[$i]}"
+    fi
+  done
+
+  local -a chosen_pos=()
+  if ! prompt_selection_indices "${#f_indices[@]}" chosen_pos; then
+    return 1
+  fi
+
+  local -a real_ids=()
+  local pos
+  for pos in "${chosen_pos[@]}"; do
+    real_ids+=("${f_indices[$((pos - 1))]}")
+  done
+
+  local csv
+  csv="$(IFS=','; echo "${real_ids[*]}")"
+  printf '%s\n' "$csv" > "$sel_file"
+
+  local unsel_file="$sdir/torrent_unselected.txt"
+  : > "$unsel_file"
+  local -A is_selected=()
+  for pos in "${chosen_pos[@]}"; do
+    is_selected["$pos"]=1
+  done
+  for (( i = 0; i < ${#f_indices[@]}; i++ )); do
+    local pnum="$((i + 1))"
+    if [[ -z "${is_selected[$pnum]:-}" ]]; then
+      printf '%s\n' "${f_paths[$i]}" >> "$unsel_file"
+    fi
+  done
+  return 0
+}
+
+inspect_and_download_folder() {
+  local target="$1"
+  local sdir="$2"
+  local saved_sel="$sdir/folder_selection.tsv"
+
+  local -a names=()
+  local -a urls=()
+  local rel u
+
+  if [[ -s "$saved_sel" ]]; then
+    echo "$(t 'استكمال تحميل المجلد بنفس الملفات المختارة سابقاً دون إعادة السؤال...' 'Resuming folder with previously selected files without prompting...')"
+    while IFS=$'\t' read -r rel u; do
+      [[ -n "$rel" && -n "$u" ]] || continue
+      names+=("$rel")
+      urls+=("$u")
+    done < "$saved_sel"
+  else
+    local list_file
+    list_file="$(mktemp)"
+    python3 - "$target" > "$list_file" <<'PY'
+import json
+import re
+import sys
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+
+url = sys.argv[1]
+
+class LinkParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() == "a":
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    self.links.append(v)
+
+def fetch(u):
+    req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+m = re.match(r"^https?://github\.com/([^/]+)/([^/]+)/tree/([^/]+)(?:/(.*))?$", url)
+if m:
+    owner, repo, branch, subpath = m.groups()
+    subpath = (subpath or "").strip("/")
+    api = f"https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1"
+    data = json.loads(fetch(api))
+    prefix = (subpath + "/") if subpath else ""
+    items = []
+    for entry in data.get("tree", []):
+        if entry.get("type") != "blob":
+            continue
+        p = entry.get("path", "")
+        if not prefix or p.startswith(prefix):
+            raw = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{urllib.parse.quote(p)}"
+            rel = p[len(prefix):] if prefix else p
+            items.append((rel, raw))
+    for rel, raw in items:
+        print(f"{rel}\t{raw}")
+    sys.exit(0)
+
+html = fetch(url)
+parser = LinkParser()
+parser.feed(html)
+seen = set()
+for href in parser.links:
+    if href.startswith(("?", "#")) or href in ("../", "./"):
+        continue
+    full = urllib.parse.urljoin(url, href)
+    if full.endswith("/") or full == url:
+        continue
+    if full not in seen and full.startswith(url.rstrip("/")):
+        seen.add(full)
+        rel = urllib.parse.unquote(full[len(url.rstrip("/")) + 1:])
+        print(f"{rel}\t{full}")
+PY
+
+    if [[ ! -s "$list_file" ]]; then
+      rm -f "$list_file"
+      echo "$(t 'لم يتم العثور على ملفات داخل الرابط.' 'No files found at this URL.')"
+      return 1
+    fi
+
+    local -a all_names=()
+    local -a all_urls=()
+    while IFS=$'\t' read -r rel u; do
+      all_names+=("$rel")
+      all_urls+=("$u")
+    done < "$list_file"
+    rm -f "$list_file"
+
+    echo "$(t 'محتوى المجلد:' 'Folder contents:')"
+    local i
+    for (( i = 0; i < ${#all_names[@]}; i++ )); do
+      printf '  %d) %s\n' "$((i + 1))" "${all_names[$i]}"
+    done
+
+    local -a chosen=()
+    if ! prompt_selection_indices "${#all_urls[@]}" chosen; then
+      return 1
+    fi
+
+    : > "$saved_sel"
+    local idx
+    for idx in "${chosen[@]}"; do
+      rel="${all_names[$((idx - 1))]}"
+      u="${all_urls[$((idx - 1))]}"
+      names+=("$rel")
+      urls+=("$u")
+      printf '%s\t%s\n' "$rel" "$u" >> "$saved_sel"
+    done
+  fi
+
+  local i dest_dir dest_file rc_file
+  for (( i = 0; i < ${#names[@]}; i++ )); do
+    rel="${names[$i]}"
+    u="${urls[$i]}"
+    dest_file="$OUT_DIR/$rel"
+    dest_dir="$(dirname "$dest_file")"
+    mkdir -p "$dest_dir"
+    echo "$(t 'فحص/تحميل:' 'Checking/downloading:') $rel"
+    rc_file=0
+    curl -L -C - --fail -o "$dest_file" -- "$u" || rc_file=$?
+    if (( rc_file == 130 || rc_file == 143 )); then
+      return "$rc_file"
+    elif (( rc_file == 33 )); then
+      wget -c -O "$dest_file" -- "$u" || return $?
+    elif (( rc_file != 0 )); then
+      wget -c -O "$dest_file" -- "$u" || return $?
+    fi
+  done
+  return 0
+}
+
+append_plain_urls_from_input() {
+  local -n _plain_urls="$1"
+  local raw line
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    raw="${raw%$'\r'}"
+    if [[ "$raw" =~ ^[[:space:]]*$ || "$raw" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    line="$(sanitize_url "$raw")"
+    if [[ -n "$line" ]]; then
+      _plain_urls+=("$line")
+    fi
+  done
+}
+
+run_file_command() {
+  local -a urls=() input_files=()
+  local out_dir="$OUT_DIR"
+  local retries="$DN_RETRIES"
+  local dry_run=0 seen_file=""
+  while (( $# > 0 )); do
+    case "$1" in
+      -o|--out|--out-dir|--output-dir)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار -o يتطلب مسار مجلد.' 'Error: -o requires a directory path.')" >&2
+          return 2
+        fi
+        out_dir="$(expand_home_path "$2")"
+        shift 2
+        ;;
+      -i|--input|--from-file|--urls-from)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار -i يتطلب مسار ملف.' 'Error: -i requires a file path.')" >&2
+          return 2
+        fi
+        input_files+=("$(expand_home_path "$2")")
+        shift 2
+        ;;
+      --stdin)
+        input_files+=("-")
+        shift
+        ;;
+      --retries)
+        if [[ ! "${2:-}" =~ ^[0-9]+$ ]]; then
+          echo "$(t 'خطأ: --retries يتطلب رقماً صحيحاً.' 'Error: --retries requires an integer.')" >&2
+          return 2
+        fi
+        retries="$2"
+        shift 2
+        ;;
+      --seen)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --seen يتطلب مسار ملف.' 'Error: --seen requires a file path.')" >&2
+          return 2
+        fi
+        seen_file="$(expand_home_path "$2")"
+        shift 2
+        ;;
+      --dry-run|-n)
+        dry_run=1
+        shift
+        ;;
+      -h|--help)
+        cat <<'EOF'
+Usage: dn file [options] "<url>" ["<url>"...]
+Download files of any type with resume and integrity checks.
+Options:
+  -o, --out, --out-dir DIR      Output directory (default: configured out_dir)
+  -i, --input, --from-file FILE Read URLs from a file (one per line; # comments allowed)
+      --stdin                   Read URLs from standard input
+      --retries N               Retry attempts (default: configured retries)
+      --seen FILE               Skip URLs already recorded as successfully downloaded
+  -n, --dry-run                 Print URLs that would be downloaded
+  -h, --help                    Show this help
+EOF
+        return 0
+        ;;
+      --)
+        shift
+        while (( $# > 0 )); do
+          urls+=("$(sanitize_url "$1")")
+          shift
+        done
+        ;;
+      -*)
+        echo "$(t 'خيار غير معروف:' 'Unknown option:') $1" >&2
+        return 2
+        ;;
+      *)
+        urls+=("$(sanitize_url "$1")")
+        shift
+        ;;
+    esac
+  done
+
+  local input_file
+  for input_file in "${input_files[@]}"; do
+    if [[ "$input_file" == "-" ]]; then
+      append_plain_urls_from_input urls
+    else
+      if [[ ! -f "$input_file" ]]; then
+        echo "$(t 'خطأ: ملف الإدخال غير موجود:' 'Error: input file not found:') $input_file" >&2
+        return 2
+      fi
+      append_plain_urls_from_input urls < "$input_file"
+    fi
+  done
+
+  if (( ${#urls[@]} == 0 )); then
+    echo "$(t 'الاستخدام: dn file "<رابط> [رابط...]" [-o مجلد]' 'Usage: dn file "<url> [url...]" [-o dir]')" >&2
+    return 2
+  fi
+
+  mkdir -p "$out_dir"
+  local ok=0 failed=0 skipped=0 attempted=0 planned=0 rc=0 u
+  local max_tries=$((retries + 1))
+  for u in "${urls[@]}"; do
+    [[ -n "$u" ]] || continue
+    if [[ -n "$seen_file" ]] && seen_url_has "$seen_file" "$u"; then
+      echo "$(t 'تخطي (تم تحميله سابقاً):' 'Skipping (already downloaded):') $u"
+      skipped=$((skipped + 1))
+      continue
+    fi
+    if (( dry_run == 1 )); then
+      echo "$(t 'تجربة جافة: سيتم التحميل:' 'Dry run: would download:') $u -> $out_dir"
+      planned=$((planned + 1))
+      continue
+    fi
+    attempted=$((attempted + 1))
+    echo "$(t 'تحميل الملف:' 'Downloading file:') $u"
+    rc=0
+    if command -v aria2c >/dev/null 2>&1; then
+      aria2c \
+        --dir="$out_dir" \
+        --continue=true \
+        --check-integrity=true \
+        --auto-file-renaming=false \
+        --allow-overwrite=false \
+        --retry-wait=2 \
+        --max-tries="$max_tries" \
+        --timeout=30 \
+        --connect-timeout=20 \
+        --max-connection-per-server="$DN_CONNECTIONS" \
+        --split="$DN_SPLIT" \
+        --min-split-size=1M \
+        -- "$u" || rc=$?
+    elif command -v curl >/dev/null 2>&1; then
+      curl -L -C - --fail --retry "$retries" --retry-delay 2 --retry-connrefused \
+        --connect-timeout 20 --output-dir "$out_dir" -O -- "$u" || rc=$?
+    elif command -v wget >/dev/null 2>&1; then
+      wget -c --tries="$max_tries" --waitretry=2 --timeout=30 -P "$out_dir" -- "$u" || rc=$?
+    else
+      echo "$(t 'خطأ: يلزم وجود aria2c أو curl أو wget.' 'Error: aria2c, curl or wget is required.')" >&2
+      return 2
+    fi
+    if (( rc == 0 )); then
+      ok=$((ok + 1))
+      [[ -n "$seen_file" ]] && seen_url_add "$seen_file" "$u"
+    else
+      failed=$((failed + 1))
+      echo "$(t 'فشل تحميل:' 'Failed to download:') $u (rc=$rc)" >&2
+    fi
+  done
+
+  if (( dry_run == 1 )); then
+    echo "$(t 'اكتملت التجربة الجافة. المخطط:' 'Dry run complete. Planned:') $planned, $(t 'متخطى:' 'skipped:') $skipped"
+    return 0
+  fi
+  if (( attempted == 0 && skipped > 0 )); then
+    echo "$(t 'جميع الملفات محمّلة مسبقاً (تم تخطيها).' 'All files were already downloaded (skipped).')"
+    return 0
+  fi
+  if (( failed > 0 )); then
+    echo "$(t 'اكتمل جزئياً:' 'Partially completed:') ok=$ok failed=$failed skipped=$skipped" >&2
+    return 1
+  fi
+  echo "$(t 'اكتمل تحميل جميع الملفات.' 'All files downloaded successfully.') (ok=$ok skipped=$skipped)"
+  return 0
+}
+
+# ---------------- Shared download automation helpers ----------------
+seen_url_has() {
+  local file="$1" url="$2"
+  [[ -n "$file" && -f "$file" ]] || return 1
+  grep -Fxq -- "$url" "$file"
+}
+
+seen_url_add() {
+  local file="$1" url="$2"
+  [[ -n "$file" && -n "$url" ]] || return 0
+  mkdir -p "$(dirname "$file")"
+  if ! seen_url_has "$file" "$url"; then
+    printf '%s\n' "$url" >> "$file"
+  fi
+}
+
+url_basename() {
+  local u="${1%%[?#]*}"
+  local b="${u##*/}"
+  if [[ -n "$b" ]]; then
+    printf '%s' "$b"
+  fi
+}
+
+get_zotify_bin() {
+  local cand
+  for cand in "${DN_ZOTIFY_BIN:-}" "$ZOTIFY_VENV_DIR/bin/zotify" "$HOME/.local/bin/zotify"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  if cand="$(command -v zotify 2>/dev/null)" && [[ -n "$cand" && -x "$cand" ]]; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  return 1
+}
+
+install_zotify_backend() {
+  local update="${1:-0}"
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "$(t 'خطأ: python3 مطلوب لتثبيت محرك Spotify المباشر.' 'Error: python3 is required to install the direct Spotify backend.')" >&2
+    return 1
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    echo "$(t 'خطأ: git مطلوب لتثبيت zotify.' 'Error: git is required to install zotify.')" >&2
+    return 1
+  fi
+  mkdir -p "$(dirname "$ZOTIFY_VENV_DIR")" || return 1
+  if [[ ! -x "$ZOTIFY_VENV_DIR/bin/python" ]]; then
+    echo "$(t 'إنشاء بيئة Python لمحرك Spotify المباشر...' 'Creating Python environment for the direct Spotify backend...')"
+    python3 -m venv "$ZOTIFY_VENV_DIR" || return 1
+  fi
+  "$ZOTIFY_VENV_DIR/bin/python" -m pip install --quiet --upgrade pip >/dev/null 2>&1 || true
+  echo "$(t 'تثبيت zotify (محرك التنزيل المباشر من Spotify)...' 'Installing zotify (direct Spotify download backend)...')"
+  if [[ "$update" == "1" ]]; then
+    "$ZOTIFY_VENV_DIR/bin/python" -m pip install --quiet --upgrade --force-reinstall "$ZOTIFY_REPO_URL" || return 1
+  else
+    "$ZOTIFY_VENV_DIR/bin/python" -m pip install --quiet --upgrade "$ZOTIFY_REPO_URL" || return 1
+  fi
+  if [[ ! -x "$ZOTIFY_VENV_DIR/bin/zotify" ]]; then
+    echo "$(t 'خطأ: فشل تثبيت zotify (لم يُنشأ الملف التنفيذي).' 'Error: zotify install failed (executable not created).')" >&2
+    return 1
+  fi
+  echo "$(t 'تم تثبيت zotify:' 'zotify installed:') $("$ZOTIFY_VENV_DIR/bin/zotify" --version 2>/dev/null || echo "$ZOTIFY_VENV_DIR/bin/zotify")"
+  return 0
+}
+
+run_zotify_pty() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    "$@"
+    return $?
+  fi
+  DN_ZOTIFY_OPEN_BROWSER="${DN_ZOTIFY_OPEN_BROWSER:-1}" python3 - "$@" <<'PY'
+import os, pty, re, select, shutil, signal, subprocess, sys
+
+cmd = sys.argv[1:]
+master, slave = pty.openpty()
+env = os.environ.copy()
+env.setdefault("PYTHONUNBUFFERED", "1")
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True, env=env)
+os.close(slave)
+
+def _stop_child(signum, frame):
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    raise SystemExit(128 + signum)
+signal.signal(signal.SIGTERM, _stop_child)
+buf = b""
+shown = set()
+open_browser = env.get("DN_ZOTIFY_OPEN_BROWSER", "1") != "0" and bool(env.get("DISPLAY") or env.get("WAYLAND_DISPLAY"))
+
+def relay(data):
+    try:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    except Exception:
+        pass
+
+def maybe_auth_url():
+    global buf
+    m = re.search(rb"https://accounts\.spotify\.com/authorize\?[A-Za-z0-9%._~:/?&=+\-]+", buf)
+    if not m:
+        return
+    url = m.group(0).decode("ascii", "ignore")
+    if url in shown:
+        return
+    shown.add(url)
+    msg = (
+        "\n" + "=" * 66 + "\n"
+        "افتح رابط Spotify التالي في المتصفح لإكمال تسجيل الدخول (ثم ارجع للطرفية):\n"
+        + url + "\n" + "=" * 66 + "\n"
+    )
+    sys.stdout.write(msg)
+    sys.stdout.flush()
+    if open_browser:
+        opener = shutil.which("xdg-open") or shutil.which("gio")
+        if opener:
+            try:
+                args = [opener, "open", url] if opener.endswith("gio") else [opener, url]
+                subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass
+
+try:
+    while True:
+        r, _, _ = select.select([master], [], [], 0.2)
+        if r:
+            try:
+                data = os.read(master, 4096)
+            except OSError:
+                data = b""
+            if data:
+                relay(data)
+                buf = (buf + data)[-32768:]
+                maybe_auth_url()
+        if proc.poll() is not None:
+            while True:
+                r, _, _ = select.select([master], [], [], 0)
+                if not r:
+                    break
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                relay(data)
+            break
+except KeyboardInterrupt:
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    sys.stderr.write("\nتم إلغاء العملية.\n")
+    sys.exit(130)
+finally:
+    try:
+        os.close(master)
+    except OSError:
+        pass
+sys.exit(proc.wait())
+PY
+}
+
+run_spotify_direct() {
+  local target="$1" out_dir="$2" audio_format="$3" quality="$4" quality_set="$5" proxy="$6" retries="$7"
+  local zbin spec type id canonical codec zq env_cmd=()
+  if ! zbin="$(get_zotify_bin)"; then
+    echo "$(t 'خطأ: محرك Spotify المباشر (zotify) غير مثبت. ثبّته بأمر: dn spotify --install-backend' 'Error: direct Spotify backend (zotify) is not installed. Install it with: dn spotify --install-backend')" >&2
+    return 127
+  fi
+  if ! spec="$(spotify_parse_target "$target")"; then
+    echo "$(t 'خطأ: التنزيل المباشر من Spotify يحتاج رابط track/album/playlist، وليس بحثاً نصياً. استخدم رابط Spotify أو --source youtube.' 'Error: direct Spotify needs a track/album/playlist URL, not a text query. Use a Spotify URL or --source youtube.')" >&2
+    return 2
+  fi
+  type="${spec%%$'\t'*}"
+  id="${spec#*$'\t'}"
+  canonical="https://open.spotify.com/$type/$id"
+  codec="${audio_format,,}"
+  case "$codec" in
+    m4a|aac) codec="aac" ;;
+    mp3) codec="mp3" ;;
+    ogg) codec="ogg" ;;
+    opus) codec="opus" ;;
+    vorbis) codec="vorbis" ;;
+    *) codec="copy" ;;
+  esac
+  zq="auto"
+  if [[ "$quality_set" == "1" && -n "$quality" ]]; then
+    case "${quality,,}" in
+      320|320k|very_high) zq="very_high" ;;
+      160|160k|high) zq="high" ;;
+      96|96k|normal) zq="normal" ;;
+      lossless) zq="lossless" ;;
+      auto|best|highest|bv*+ba/b) zq="auto" ;;
+      *) zq="auto" ;;
+    esac
+  fi
+  mkdir -p "$out_dir" || {
+    echo "$(t 'خطأ: تعذّر إنشاء مجلد الإخراج:' 'Error: cannot create output directory:') $out_dir" >&2
+    return 2
+  }
+  local stage_dir rc=0 moved=0 f bn
+  stage_dir="$(mktemp -d "${out_dir%/}/.dn-zotify.XXXXXX")" || {
+    echo "$(t 'خطأ: تعذّر إنشاء مجلد مؤقت للتنزيل.' 'Error: cannot create a temporary download directory.')" >&2
+    return 2
+  }
+  local -a zargs=(
+    -rp "$stage_dir"
+    -rpp "$stage_dir"
+    --disable-song-archive True
+    --disable-directory-archives True
+    --output "{artist} - {song_name}"
+    --codec "$codec"
+    -q "$zq"
+    --print-splash False
+    --retry-attempts "$retries"
+    --retry-delay 2
+  )
+  if [[ -n "$proxy" ]]; then
+    env_cmd=(env "HTTP_PROXY=$proxy" "HTTPS_PROXY=$proxy" "http_proxy=$proxy" "https_proxy=$proxy")
+  fi
+  echo "$(t 'Spotify مباشر (zotify):' 'Spotify direct (zotify):') $canonical -> $out_dir [codec=$codec quality=$zq]"
+  if [[ ! -s "$HOME/.config/zotify/credentials.json" ]]; then
+    echo "$(t 'تسجيل الدخول مطلوب أول مرة: سيظهر رابط OAuth كامل هنا ويفتح في المتصفح إن أمكن. لا تضغط Ctrl+C قبل إكمال الموافقة.' 'First-run login required: the full OAuth link will be printed here and opened in your browser when possible. Do not press Ctrl+C before finishing approval.')"
+  fi
+  run_zotify_pty "${env_cmd[@]}" "$zbin" "${zargs[@]}" -- "$canonical"
+  rc=$?
+  shopt -s nullglob dotglob
+  for f in "$stage_dir"/*; do
+    bn="${f##*/}"
+    [[ "$bn" == *.log || "$bn" == .* ]] && continue
+    if mv -f -- "$f" "$out_dir/"; then
+      moved=$((moved + 1))
+    fi
+  done
+  shopt -u nullglob dotglob
+  rm -rf -- "$stage_dir"
+  if (( moved == 0 )); then
+    if (( rc == 0 )); then
+      echo "$(t 'خطأ: لم يتم تنزيل أي ملف من Spotify.' 'Error: no file was downloaded from Spotify.')" >&2
+      rc=1
+    fi
+    echo "$(t 'تلميح: إذا كان الحساب Spotify Free فقد يرفض Spotify مفاتيح الصوت للمسارات الكاملة؛ التنزيل المباشر الكامل يتطلب Spotify Premium. يمكن استخدام --source youtube كبديل.' 'Hint: on a Spotify Free account Spotify may refuse audio keys for full tracks; full direct downloads require Spotify Premium. You can fall back to --source youtube.')" >&2
+  fi
+  return "$rc"
+}
+
+usage_spotify() {
+  cat <<'EOF'
+Usage: dn spotify "<spotify-url|search query>" [options]
+Download directly from Spotify (default for Spotify links) using zotify/librespot with your own account.
+Text queries use public metadata + YouTube matching (yt-dlp); Spotify links use the direct backend.
+Direct Spotify is audio-only; --video uses YouTube matching (or --source youtube explicitly).
+
+Options:
+  -o, --out DIR             Output directory (default: configured out_dir / site profile)
+  -q, --quality VALUE       Direct: auto|very_high(320)|high(160)|normal(96). YouTube video: 1080, 720p, best, selector
+      --video               Download video + audio (mp4) via YouTube matching (not direct Spotify)
+      --audio               Audio only (default; direct Spotify for Spotify links)
+      --audio-format FMT    Audio format (direct: mp3|aac/m4a|ogg|opus|vorbis|copy; YouTube: mp3|m4a|opus...)
+      --source MODE         auto (default) | spotify (direct only) | youtube (old matching path)
+      --direct              Alias for --source spotify
+      --youtube             Alias for --source youtube
+      --list                List tracks from public Spotify metadata without downloading/login
+  -n, --count, --pick N     YouTube path: download only first N tracks
+      --install-backend     Install/update the zotify direct backend in ~/.local/share/dn-cli/zotify-venv
+      --cookies FILE        Netscape cookies file for yt-dlp (YouTube path)
+      --cookies-from-browser BROWSER|auto
+                            Browser cookies for yt-dlp (YouTube path)
+      --proxy URL           Proxy (direct backend via HTTP(S)_PROXY; YouTube via --proxy)
+      --retries N           Retry count (default: configured retries)
+  -h, --help                Show this help
+Direct backend notes:
+  - First direct run prints a Spotify login link (OAuth PKCE); open it in a browser and approve.
+    Credentials are saved under ~/.config/zotify/ and reused on later runs.
+  - Direct audio is fetched from Spotify itself, never substituted from YouTube. Full-track
+    streaming requires Spotify Premium; Free accounts are rejected by Spotify audio-key checks.
+  - With --source auto (default), a failed direct attempt falls back automatically to YouTube
+    matching so the track still downloads; use --source spotify to disable the fallback.
+  - Install/update backend: dn spotify --install-backend
+Examples:
+  dn spotify "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT"                 # direct audio
+  dn spotify "https://open.spotify.com/album/..." --audio-format m4a -q 320           # direct audio, 320k
+  dn spotify "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M" --list
+  dn spotify "https://open.spotify.com/playlist/..." --video -q 1080                  # YouTube video path
+  dn spotify "https://open.spotify.com/playlist/..." --source youtube                 # force old matching
+  dn spotify "rick astley never gonna give you up" --audio                            # text query via yt-dlp
+EOF
+}
+
+spotify_parse_target() {
+  local t="$1"
+  if [[ "$t" =~ ^spotify:(track|album|playlist):([A-Za-z0-9]+) ]]; then
+    printf '%s\t%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    return 0
+  fi
+  if [[ "$t" =~ (open|music)\.spotify\.com/(intl-[A-Za-z-]+/)?(track|album|playlist)/([A-Za-z0-9]+) ]]; then
+    printf '%s\t%s' "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
+    return 0
+  fi
+  return 1
+}
+
+spotify_fetch_tracks() {
+  local target="$1" spec type id tmp rc=0 ua
+  spec="$(spotify_parse_target "$target")" || return 1
+  type="${spec%%$'\t'*}"
+  id="${spec#*$'\t'}"
+  tmp="$(mktemp)" || return 1
+  ua="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 30 -A "$ua" "https://open.spotify.com/embed/$type/$id" -o "$tmp" || rc=$?
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --timeout=30 --user-agent="$ua" -O "$tmp" "https://open.spotify.com/embed/$type/$id" || rc=$?
+  else
+    rm -f -- "$tmp"
+    return 2
+  fi
+  if (( rc != 0 )); then
+    rm -f -- "$tmp"
+    return "$rc"
+  fi
+  python3 - "$tmp" <<'PY'
+import json
+import re
+import sys
+
+try:
+    html = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+except Exception:
+    sys.exit(1)
+match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+raw = match.group(1) if match else None
+if raw is None:
+    for candidate in re.findall(r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', html, re.S):
+        if '"props"' in candidate and ('"entity"' in candidate or '"trackList"' in candidate):
+            raw = candidate
+            break
+if not raw:
+    sys.exit(1)
+try:
+    data = json.loads(raw)
+except Exception:
+    sys.exit(1)
+
+
+def find_entity(obj):
+    if isinstance(obj, dict):
+        if obj.get("type") in ("track", "playlist", "album") and (
+            "name" in obj or "trackList" in obj
+        ):
+            return obj
+        for value in obj.values():
+            found = find_entity(value)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for value in obj:
+            found = find_entity(value)
+            if found:
+                return found
+    return None
+
+
+entity = find_entity(data)
+if not entity:
+    sys.exit(1)
+
+
+def clean(value):
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def emit(title, artist):
+    title = clean(title)
+    artist = clean(artist)
+    if title:
+        print(title + "\t" + artist)
+
+
+if entity.get("type") == "track" or ("trackList" not in entity and entity.get("name")):
+    artists = entity.get("artists") or []
+    names = []
+    for item in artists:
+        if isinstance(item, dict):
+            names.append(clean(item.get("name")))
+        elif item:
+            names.append(clean(item))
+    artist_text = ", ".join(name for name in names if name) or entity.get("subtitle")
+    emit(entity.get("name") or entity.get("title"), artist_text)
+else:
+    tracks = entity.get("trackList") or entity.get("tracks") or []
+    for track in tracks:
+        if not isinstance(track, dict):
+            continue
+        artist_text = track.get("subtitle")
+        if not artist_text:
+            artists = track.get("artists") or []
+            if isinstance(artists, list):
+                names = []
+                for item in artists:
+                    if isinstance(item, dict):
+                        names.append(clean(item.get("name")))
+                    elif item:
+                        names.append(clean(item))
+                artist_text = ", ".join(name for name in names if name)
+        emit(track.get("title") or track.get("name"), artist_text)
+PY
+  rc=$?
+  rm -f -- "$tmp"
+  return "$rc"
+}
+
+spotify_video_format() {
+  local q="${1:-}"
+  if [[ "$q" =~ ^([0-9]{3,4})p?$ ]]; then
+    local height="${BASH_REMATCH[1]}"
+    printf 'bv*[height<=%s]+ba/b[height<=%s]/b' "$height" "$height"
+  elif [[ -n "$q" && "$q" != "best" && "$q" != "bv*+ba/b" ]]; then
+    printf '%s' "$q"
+  else
+    printf 'bv*+ba/b'
+  fi
+}
+
+run_spotify_command() {
+  local out_dir="" quality="" audio_format="" video_mode=0 list_only=0 count=""
+  local cookies="" browser="" proxy="" retries=""
+  local source="auto" install_backend=0
+  local out_set=0 quality_set=0 audio_fmt_set=0 cookies_set=0 browser_set=0 proxy_set=0 retries_set=0
+  local -a positional=()
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help)
+        usage_spotify
+        return 0
+        ;;
+      -o|--out|--out-dir|--output-dir)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار -o يتطلب مسار مجلد.' 'Error: -o requires a directory path.')" >&2
+          return 2
+        fi
+        out_dir="$2"
+        out_set=1
+        shift 2
+        ;;
+      -q|--quality|-f|--format)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار -q يتطلب قيمة جودة.' 'Error: -q requires a quality value.')" >&2
+          return 2
+        fi
+        quality="$2"
+        quality_set=1
+        shift 2
+        ;;
+      --audio-format)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --audio-format يتطلب قيمة.' 'Error: --audio-format requires a value.')" >&2
+          return 2
+        fi
+        audio_format="$2"
+        audio_fmt_set=1
+        shift 2
+        ;;
+      --video)
+        video_mode=1
+        shift
+        ;;
+      --audio)
+        video_mode=0
+        shift
+        ;;
+      -n|--count|--limit|--pick)
+        if [[ ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+          echo "$(t 'خطأ: الخيار --count يتطلب رقماً صحيحاً موجباً.' 'Error: --count requires a positive integer.')" >&2
+          return 2
+        fi
+        count="$2"
+        shift 2
+        ;;
+      --list)
+        list_only=1
+        shift
+        ;;
+      --direct|--spotify)
+        source="spotify"
+        shift
+        ;;
+      --youtube|--yt)
+        source="youtube"
+        shift
+        ;;
+      --source)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار --source يتطلب auto أو spotify أو youtube.' 'Error: --source requires auto, spotify, or youtube.')" >&2
+          return 2
+        fi
+        case "${2,,}" in
+          auto) source="auto" ;;
+          spotify|direct) source="spotify" ;;
+          youtube|yt) source="youtube" ;;
+          *)
+            echo "$(t 'خطأ: قيمة --source غير معروفة:' 'Error: unknown --source value:') $2" >&2
+            return 2
+            ;;
+        esac
+        shift 2
+        ;;
+      --install-backend|--install-zotify)
+        install_backend=1
+        shift
+        ;;
+      --cookies)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --cookies يتطلب مسار ملف.' 'Error: --cookies requires a file path.')" >&2
+          return 2
+        fi
+        cookies="$2"
+        cookies_set=1
+        shift 2
+        ;;
+      --cookies-from-browser)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --cookies-from-browser يتطلب اسم متصفح.' 'Error: --cookies-from-browser requires a browser name.')" >&2
+          return 2
+        fi
+        browser="$2"
+        browser_set=1
+        shift 2
+        ;;
+      --proxy)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --proxy يتطلب رابط وكيل.' 'Error: --proxy requires a proxy URL.')" >&2
+          return 2
+        fi
+        proxy="$2"
+        proxy_set=1
+        shift 2
+        ;;
+      --retries)
+        if [[ ! "${2:-}" =~ ^[0-9]+$ ]]; then
+          echo "$(t 'خطأ: --retries يتطلب رقماً صحيحاً.' 'Error: --retries requires an integer.')" >&2
+          return 2
+        fi
+        retries="$2"
+        retries_set=1
+        shift 2
+        ;;
+      --)
+        shift
+        positional+=("$@")
+        break
+        ;;
+      -*)
+        echo "$(t 'خيار غير معروف:' 'Unknown option:') $1" >&2
+        return 2
+        ;;
+      *)
+        positional+=("$1")
+        shift
+        ;;
+    esac
+  done
+  local target
+  target="$(trim_ws "${positional[*]-}")"
+  if (( install_backend == 1 )); then
+    install_zotify_backend 0 || return $?
+    if [[ -z "$target" ]]; then
+      return 0
+    fi
+  fi
+  if [[ -z "$target" ]]; then
+    usage_spotify >&2
+    return 2
+  fi
+  local apply_target="$target"
+  if [[ "$target" != *"://"* && "$target" != spotify:* ]]; then
+    apply_target="https://open.spotify.com/"
+  fi
+  apply_site_profile_globals "$apply_target" >/dev/null 2>&1 || true
+  if (( out_set == 0 )); then
+    out_dir="$OUT_DIR"
+  fi
+  if (( audio_fmt_set == 0 )); then
+    audio_format="$DN_AUDIO_FORMAT"
+  fi
+  if (( cookies_set == 0 && browser_set == 0 )); then
+    cookies="$DN_COOKIES_FILE"
+    browser="$DN_COOKIES_FROM_BROWSER"
+  fi
+  if (( cookies_set == 1 && browser_set == 0 )); then
+    browser=""
+  fi
+  if (( browser_set == 1 && cookies_set == 0 )); then
+    cookies=""
+  fi
+  if (( proxy_set == 0 )); then
+    proxy="$DN_PROXY"
+  fi
+  if (( retries_set == 0 )); then
+    retries="$DN_RETRIES"
+  fi
+  out_dir="$(expand_home_path "$out_dir")"
+  if [[ -n "$cookies" ]]; then
+    cookies="$(expand_home_path "$cookies")"
+  fi
+
+  local effective_source="$source" is_spotify_target=0
+  if spotify_parse_target "$target" >/dev/null 2>&1; then
+    is_spotify_target=1
+  fi
+  if [[ "$source" == "auto" ]]; then
+    if (( is_spotify_target == 1 )) && (( video_mode == 0 )); then
+      effective_source="spotify"
+    else
+      effective_source="youtube"
+    fi
+  fi
+  if (( list_only == 1 )); then
+    effective_source="youtube"
+  fi
+  if [[ "$effective_source" == "spotify" ]]; then
+    if (( is_spotify_target == 0 )); then
+      echo "$(t 'خطأ: التنزيل المباشر من Spotify يحتاج رابط track/album/playlist، وليس بحثاً نصياً.' 'Error: direct Spotify needs a track/album/playlist URL, not a text query.')" >&2
+      return 2
+    fi
+    if (( video_mode == 1 )); then
+      echo "$(t 'خطأ: Spotify المباشر صوت فقط. استخدم --audio أو --source youtube للفيديو.' 'Error: direct Spotify is audio-only. Use --audio or --source youtube for video.')" >&2
+      return 2
+    fi
+    local direct_rc=0
+    run_spotify_direct "$target" "$out_dir" "$audio_format" "$quality" "$quality_set" "$proxy" "$retries" || direct_rc=$?
+    if (( direct_rc == 0 )); then
+      return 0
+    fi
+    if [[ "$source" != "auto" ]]; then
+      return "$direct_rc"
+    fi
+    echo "$(t 'فشل Spotify المباشر؛ التحويل تلقائياً إلى مسار YouTube البديل...' 'Direct Spotify failed; falling back to the YouTube path automatically...')" >&2
+    effective_source="youtube"
+  fi
+
+  if (( quality_set == 0 )); then
+    quality="$DN_FORMAT"
+  fi
+  local ytdlp_bin
+  if ! ytdlp_bin="$(get_ytdlp_bin)"; then
+    echo "$(t 'خطأ: لم يتم العثور على yt-dlp. شغّل ./install.sh لتثبيته.' 'Error: yt-dlp not found. Run ./install.sh to install it.')" >&2
+    return 1
+  fi
+  local -a auth_args=()
+  if [[ -n "$cookies" ]]; then
+    if [[ ! -f "$cookies" ]]; then
+      echo "$(t 'خطأ: ملف الكوكيز غير موجود:' 'Error: cookies file not found:') $cookies" >&2
+      return 2
+    fi
+    auth_args+=(--cookies "$cookies")
+  elif [[ -n "$browser" ]]; then
+    local browser_spec=""
+    if browser_spec="$(resolve_cookie_browser_spec "$browser")"; then
+      auth_args+=(--cookies-from-browser "$browser_spec")
+    fi
+  fi
+  if [[ -n "$proxy" ]]; then
+    auth_args+=(--proxy "$proxy")
+  fi
+
+  local tmpdir
+  tmpdir="$(mktemp -d)" || return 1
+  local tracks_file="$tmpdir/tracks.tsv"
+  if spotify_parse_target "$target" >/dev/null 2>&1; then
+    if ! spotify_fetch_tracks "$target" > "$tracks_file"; then
+      echo "$(t 'خطأ: تعذّر جلب بيانات Spotify. تأكد من أن الرابط عام وصالح.' 'Error: could not fetch Spotify metadata. Check that the link is public and valid.')" >&2
+      rm -rf -- "$tmpdir"
+      return 1
+    fi
+  else
+    printf '%s\t\n' "$target" > "$tracks_file"
+  fi
+  if [[ ! -s "$tracks_file" ]]; then
+    echo "$(t 'لم يتم العثور على مسارات.' 'No tracks found.')" >&2
+    rm -rf -- "$tmpdir"
+    return 1
+  fi
+  local total
+  total="$(wc -l < "$tracks_file" | tr -d '[:space:]')"
+
+  if (( list_only == 1 )); then
+    local idx=0 title artist
+    while IFS=$'\t' read -r title artist; do
+      [[ -n "$title" ]] || continue
+      idx=$((idx + 1))
+      if [[ -n "$count" ]] && (( idx > count )); then
+        break
+      fi
+      if [[ -n "$artist" ]]; then
+        printf '%d. %s — %s\n' "$idx" "$title" "$artist"
+      else
+        printf '%d. %s\n' "$idx" "$title"
+      fi
+    done < "$tracks_file"
+    rm -rf -- "$tmpdir"
+    return 0
+  fi
+
+  if ! mkdir -p "$out_dir"; then
+    echo "$(t 'خطأ: تعذّر إنشاء مجلد الإخراج:' 'Error: cannot create output directory:') $out_dir" >&2
+    rm -rf -- "$tmpdir"
+    return 2
+  fi
+  local fmt_video yt_audio_format="$audio_format"
+  fmt_video="$(spotify_video_format "$quality")"
+  if [[ "$yt_audio_format" == "copy" ]]; then
+    yt_audio_format="best"
+  fi
+  local index=0 ok=0 failed=0 title artist search_query
+  while IFS=$'\t' read -r title artist; do
+    [[ -n "$title" ]] || continue
+    index=$((index + 1))
+    if [[ -n "$count" ]] && (( index > count )); then
+      break
+    fi
+    if [[ -n "$artist" ]]; then
+      search_query="${artist} - ${title}"
+    else
+      search_query="$title"
+    fi
+    local -a yargs=(
+      --no-playlist
+      --no-overwrites
+      --continue
+      --part
+      --retries "$retries"
+      --fragment-retries "$retries"
+      -P "$out_dir"
+      --download-archive "$BASE_DIR/spotify.archive"
+    )
+    yargs+=("${auth_args[@]}")
+    if (( video_mode == 1 )); then
+      yargs+=(-f "$fmt_video" --merge-output-format mp4 --embed-metadata)
+    else
+      yargs+=(-f "ba/b" -x --audio-format "$yt_audio_format" --audio-quality 0 --embed-metadata)
+    fi
+    echo "$(t 'Spotify' 'Spotify') [$index/$total]: $title${artist:+ — $artist} (ytsearch1)"
+    if run_ytdlp_clean "$ytdlp_bin" "${yargs[@]}" -- "ytsearch1:$search_query"; then
+      ok=$((ok + 1))
+    else
+      failed=$((failed + 1))
+      echo "$(t 'فشل المسار:' 'Track failed:') $title" >&2
+    fi
+  done < "$tracks_file"
+  rm -rf -- "$tmpdir"
+  echo "$(t 'اكتمل Spotify:' 'Spotify done:') ok=$ok failed=$failed -> $out_dir"
+  if (( ok == 0 && failed > 0 )); then
+    return 1
+  fi
+  return 0
+}
+
+reset_job_defaults() {
+  JOB_OUT_DIR="$OUT_DIR"
+  JOB_MODE="auto"
+  JOB_FORMAT="$DN_FORMAT"
+  JOB_AUDIO_FORMAT="$DN_AUDIO_FORMAT"
+  JOB_PLAYLIST="$DN_PLAYLIST"
+  JOB_SUBS="$DN_SUBS"
+  JOB_SUB_LANGS=""
+  JOB_COOKIES="$(expand_home_path "$DN_COOKIES_FILE")"
+  JOB_COOKIES_BROWSER="$DN_COOKIES_FROM_BROWSER"
+  JOB_PROXY="$DN_PROXY"
+  JOB_RETRIES="$DN_RETRIES"
+  JOB_SEEN_FILE="$DN_SEEN_FILE"
+  JOB_YTDLP_ARCHIVE="$DN_DOWNLOAD_ARCHIVE"
+  JOB_DRY_RUN=0
+  JOB_JSON=0
+  JOB_RESULT_STATUS=""
+  JOB_RESULT_KIND=""
+  JOB_RESULT_MODE=""
+  JOB_RESULT_PATH=""
+  JOB_RESULT_MESSAGE=""
+  JOB_OUT_SET=0
+  JOB_FORMAT_SET=0
+  JOB_AUDIO_FORMAT_SET=0
+  JOB_PLAYLIST_SET=0
+  JOB_SUBS_SET=0
+  JOB_COOKIES_SET=0
+  JOB_BROWSER_SET=0
+  JOB_PROXY_SET=0
+  JOB_RETRIES_SET=0
+}
+
+download_direct_to_dir() {
+  local url="$1" out_dir="$2" retries="${3:-$DN_RETRIES}"
+  mkdir -p "$out_dir"
+  local rc=0 max_tries=$((retries + 1))
+  if command -v aria2c >/dev/null 2>&1; then
+    aria2c \
+      --dir="$out_dir" \
+      --continue=true \
+      --check-integrity=true \
+      --auto-file-renaming=false \
+      --allow-overwrite=false \
+      --retry-wait=2 \
+      --max-tries="$max_tries" \
+      --timeout=30 \
+      --connect-timeout=20 \
+      --max-connection-per-server="$DN_CONNECTIONS" \
+      --split="$DN_SPLIT" \
+      --min-split-size=1M \
+      -- "$url" || rc=$?
+    if (( rc == 0 || rc == 7 || rc == 130 || rc == 143 )); then
+      return "$rc"
+    fi
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    rc=0
+    if curl -L -C - --fail --retry "$retries" --retry-delay 2 --retry-connrefused \
+      --connect-timeout 20 --output-dir "$out_dir" -O -- "$url"; then
+      return 0
+    else
+      rc=$?
+    fi
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    if wget -c --tries="$max_tries" --waitretry=2 --timeout=30 -P "$out_dir" -- "$url"; then
+      return 0
+    else
+      rc=$?
+    fi
+  fi
+  if (( rc == 0 )); then
+    echo "$(t 'خطأ: يلزم وجود aria2c أو curl أو wget.' 'Error: aria2c, curl or wget is required.')" >&2
+    return 2
+  fi
+  return "$rc"
+}
+
+append_ytdlp_common_args() {
+  local -n _ytc_out="$1"
+  _ytc_out+=(--retries "$JOB_RETRIES" --fragment-retries "$JOB_RETRIES")
+  if [[ -n "$JOB_COOKIES" ]]; then
+    _ytc_out+=(--cookies "$JOB_COOKIES")
+  fi
+  if [[ -n "$JOB_COOKIES_BROWSER" ]]; then
+    local _browser_spec=""
+    if _browser_spec="$(resolve_cookie_browser_spec "$JOB_COOKIES_BROWSER")"; then
+      _ytc_out+=(--cookies-from-browser "$_browser_spec")
+    fi
+  fi
+  if [[ -n "$JOB_PROXY" ]]; then
+    _ytc_out+=(--proxy "$JOB_PROXY")
+  fi
+  if [[ -n "$JOB_YTDLP_ARCHIVE" ]]; then
+    _ytc_out+=(--download-archive "$JOB_YTDLP_ARCHIVE")
+  fi
+}
+
+emit_job_json() {
+  local rc="$1" url="$2"
+  python3 - "$JOB_RESULT_STATUS" "$rc" "$url" "$JOB_OUT_DIR" "$JOB_RESULT_MODE" "$JOB_RESULT_KIND" "$JOB_RESULT_PATH" "$JOB_RESULT_MESSAGE" <<'PY'
+import json
+import sys
+
+status, rc, url, directory, mode, kind, path, message = sys.argv[1:9]
+payload = {
+    "status": status,
+    "exit_code": int(rc),
+    "url": url,
+    "directory": directory,
+    "mode": mode,
+    "kind": kind,
+    "path": path or None,
+}
+if message:
+    payload["message"] = message
+print(json.dumps(payload, ensure_ascii=False))
+PY
+}
+
+execute_download_job() {
+  local url="$1"
+  JOB_RESULT_STATUS="failed"
+  JOB_RESULT_KIND="$(detect_kind "$url")"
+  JOB_RESULT_MODE="$JOB_MODE"
+  JOB_RESULT_PATH=""
+  JOB_RESULT_MESSAGE=""
+  if [[ -z "$url" ]]; then
+    JOB_RESULT_MESSAGE="empty url"
+    echo "$(t 'خطأ: الرابط فارغ.' 'Error: URL is empty.')" >&2
+    return 2
+  fi
+  apply_site_profile_job "$url" || true
+  if [[ -n "$JOB_SEEN_FILE" ]] && seen_url_has "$JOB_SEEN_FILE" "$url"; then
+    JOB_RESULT_STATUS="skipped"
+    echo "$(t 'تخطي (مسجّل سابقاً):' 'Skipping (already seen):') $url"
+    return 0
+  fi
+
+  local effective_mode="$JOB_MODE"
+  if [[ "$effective_mode" == "auto" ]]; then
+    case "$JOB_RESULT_KIND" in
+      yt) effective_mode="video" ;;
+      git) effective_mode="git" ;;
+      folder|site) effective_mode="site" ;;
+      direct) effective_mode="file" ;;
+      web) effective_mode="web" ;;
+      cn) effective_mode="cn" ;;
+      spotify) effective_mode="spotify" ;;
+      torrent) effective_mode="torrent" ;;
+      udemy) effective_mode="udemy" ;;
+      drm) effective_mode="drm" ;;
+      *) effective_mode="file" ;;
+    esac
+  fi
+  if [[ "$JOB_RESULT_KIND" == "spotify" && ( "$effective_mode" == "auto" || "$effective_mode" == "video" || "$effective_mode" == "audio" ) ]]; then
+    effective_mode="spotify"
+  fi
+  JOB_RESULT_MODE="$effective_mode"
+  if [[ -n "$JOB_SEEN_FILE" ]]; then
+    JOB_SEEN_FILE="$(expand_home_path "$JOB_SEEN_FILE")"
+  fi
+  if [[ -n "$JOB_COOKIES" ]]; then
+    JOB_COOKIES="$(expand_home_path "$JOB_COOKIES")"
+    if [[ ! -f "$JOB_COOKIES" ]]; then
+      JOB_RESULT_MESSAGE="cookies file not found"
+      echo "$(t 'خطأ: ملف الكوكيز غير موجود:' 'Error: cookies file not found:') $JOB_COOKIES" >&2
+      return 2
+    fi
+  fi
+  echo "[$(t 'الوضع' 'mode')=$effective_mode] $url -> $JOB_OUT_DIR"
+
+  if (( JOB_DRY_RUN == 1 )); then
+    JOB_RESULT_STATUS="planned"
+    echo "$(t 'تجربة جافة: لن يتم التحميل.' 'Dry run: no download performed.')"
+    return 0
+  fi
+  if ! mkdir -p "$JOB_OUT_DIR"; then
+    JOB_RESULT_MESSAGE="cannot create output directory"
+    echo "$(t 'خطأ: تعذّر إنشاء مجلد الإخراج:' 'Error: cannot create output directory:') $JOB_OUT_DIR" >&2
+    return 2
+  fi
+
+  local rc=0
+  local explicit_proxy=0 auto_proxy_active=0
+  local cookie_browser="$JOB_COOKIES_BROWSER"
+  if [[ -n "$JOB_PROXY" ]]; then
+    explicit_proxy=1
+  fi
+  if [[ "$cookie_browser" == "auto" ]]; then
+    cookie_browser="$(resolve_cookie_browser_spec auto 2>/dev/null || true)"
+  fi
+  if (( explicit_proxy == 0 )) && auto_proxy_enabled && is_geo_blocked_url "$url" && [[ "$effective_mode" == "video" || "$effective_mode" == "audio" || "$effective_mode" == "web" ]]; then
+    local auto_proxy_value=""
+    echo "$(t 'الموقع قد يكون محجوباً جغرافياً — جلب بروكسي تلقائي وفحص الجلسة...' 'Site may be geo-blocked — fetching an auto proxy and checking the session...')" >&2
+    if auto_proxy_value="$(resolve_auto_proxy "$url" "$JOB_COOKIES" "$cookie_browser" "" "")"; then
+      if [[ "$auto_proxy_value" == "DIRECT" ]]; then
+        echo "$(t 'الموقع متاح مباشرة — بدون بروكسي.' 'Site is reachable directly — no proxy needed.')" >&2
+      elif [[ -n "$auto_proxy_value" ]]; then
+        JOB_PROXY="$auto_proxy_value"
+        auto_proxy_active=1
+        echo "$(t 'تم اختيار بروكسي بعد فحص الجلسة:' 'Auto proxy selected after session check:') $JOB_PROXY" >&2
+      fi
+    else
+      echo "$(t 'لم يُعثر على بروكسي تلقائي صالح — ستتم المحاولة المباشرة.' 'No valid auto proxy found — trying direct access.')" >&2
+    fi
+  fi
+  case "$effective_mode" in
+    file|direct)
+      download_direct_to_dir "$url" "$JOB_OUT_DIR" "$JOB_RETRIES" || rc=$?
+      if (( rc == 0 )); then
+        local fname
+        fname="$(url_basename "$url")"
+        if [[ -n "$fname" && -f "$JOB_OUT_DIR/$fname" ]]; then
+          JOB_RESULT_PATH="$JOB_OUT_DIR/$fname"
+        else
+          JOB_RESULT_PATH="$JOB_OUT_DIR"
+        fi
+      fi
+      ;;
+    video|audio)
+      local ytdlp_bin
+      if ! ytdlp_bin="$(get_ytdlp_bin)"; then
+        JOB_RESULT_MESSAGE="yt-dlp not found"
+        echo "$(t 'خطأ: لم يتم العثور على yt-dlp. شغّل ./install.sh لتثبيته.' 'Error: yt-dlp not found. Run ./install.sh to install it.')" >&2
+        return 1
+      fi
+      local -a yargs=()
+      append_ytdlp_common_args yargs
+      if (( JOB_PLAYLIST == 1 )); then
+        yargs+=(--yes-playlist --ignore-errors)
+      else
+        yargs+=(--no-playlist)
+      fi
+      yargs+=(--continue --part --no-overwrites -P "$JOB_OUT_DIR")
+      if [[ "$effective_mode" == "video" ]]; then
+        yargs+=(-f "$JOB_FORMAT" --merge-output-format mp4)
+        if (( JOB_SUBS == 1 )); then
+          yargs+=(--write-subs --embed-subs)
+          if [[ -n "$JOB_SUB_LANGS" ]]; then
+            yargs+=(--sub-langs "$JOB_SUB_LANGS")
+          fi
+        fi
+      else
+        yargs+=(-f "ba/b" -x --audio-format "$JOB_AUDIO_FORMAT" --audio-quality 0 --embed-metadata)
+      fi
+      run_ytdlp_job_with_proxy_retry "$ytdlp_bin" "$url" "$explicit_proxy" "$auto_proxy_active" "$JOB_COOKIES" "$cookie_browser" yargs || rc=$?
+      if (( rc == 0 )); then
+        JOB_RESULT_PATH="$JOB_OUT_DIR"
+      fi
+      ;;
+    web)
+      local web_ytdlp web_ok=0
+      if web_ytdlp="$(get_ytdlp_bin)"; then
+        local -a wyargs=()
+        append_ytdlp_common_args wyargs
+        wyargs+=(--no-playlist --continue --part --no-overwrites -P "$JOB_OUT_DIR")
+        wyargs+=(-f "$JOB_FORMAT" --merge-output-format mp4)
+        if (( JOB_SUBS == 1 )); then
+          wyargs+=(--write-subs --embed-subs)
+          if [[ -n "$JOB_SUB_LANGS" ]]; then
+            wyargs+=(--sub-langs "$JOB_SUB_LANGS")
+          fi
+        fi
+        echo "$(t 'موقع غير معروف — تجربة yt-dlp أولاً ثم التحميل المباشر عند الفشل.' 'Unknown site — trying yt-dlp first, falling back to direct download on failure.')"
+        if run_ytdlp_clean "$web_ytdlp" "${wyargs[@]}" -- "$url"; then
+          web_ok=1
+        else
+          echo "$(t 'تعذّر استخراج الفيديو عبر yt-dlp — التحويل إلى التحميل المباشر.' 'yt-dlp could not extract media — falling back to direct download.')" >&2
+        fi
+      fi
+      if (( web_ok == 0 )); then
+        download_direct_to_dir "$url" "$JOB_OUT_DIR" "$JOB_RETRIES" || rc=$?
+      fi
+      if (( rc == 0 )); then
+        JOB_RESULT_PATH="$JOB_OUT_DIR"
+      fi
+      ;;
+    spotify)
+      local -a spargs=(-o "$JOB_OUT_DIR")
+      if [[ "$JOB_MODE" == "video" ]]; then
+        spargs+=(--video)
+      elif [[ "$JOB_MODE" == "audio" ]]; then
+        spargs+=(--audio)
+      fi
+      if [[ "${JOB_FORMAT_SET:-0}" == "1" && -n "$JOB_FORMAT" ]]; then
+        spargs+=(--quality "$JOB_FORMAT")
+      fi
+      if [[ "${JOB_AUDIO_FORMAT_SET:-0}" == "1" && -n "$JOB_AUDIO_FORMAT" ]]; then
+        spargs+=(--audio-format "$JOB_AUDIO_FORMAT")
+      fi
+      if [[ -n "$JOB_COOKIES" ]]; then
+        spargs+=(--cookies "$JOB_COOKIES")
+      elif [[ -n "$JOB_COOKIES_BROWSER" ]]; then
+        spargs+=(--cookies-from-browser "$JOB_COOKIES_BROWSER")
+      fi
+      if [[ -n "$JOB_PROXY" ]]; then
+        spargs+=(--proxy "$JOB_PROXY")
+      fi
+      if [[ -n "$JOB_RETRIES" ]]; then
+        spargs+=(--retries "$JOB_RETRIES")
+      fi
+      run_spotify_command "${spargs[@]}" -- "$url" || rc=$?
+      if (( rc == 0 )); then
+        JOB_RESULT_PATH="$JOB_OUT_DIR"
+      fi
+      ;;
+    cn)
+      local cn_bin
+      if ! cn_bin="$(get_dn_cn_bin)"; then
+        JOB_RESULT_MESSAGE="dn-cn helper not found"
+        echo "$(t 'خطأ: لم يتم العثور على المكوّن الداخلي dn-cn. شغّل ./install.sh لتثبيته.' 'Error: internal helper dn-cn not found. Run ./install.sh to install it.')" >&2
+        rc=1
+      else
+        local -a cnargs=(-o "$JOB_OUT_DIR")
+        if [[ -n "$JOB_FORMAT" && "$JOB_FORMAT" != "$DN_FORMAT" ]]; then
+          cnargs+=(-q "$JOB_FORMAT")
+        fi
+        if (( JOB_SUBS == 1 )); then
+          cnargs+=(--subs)
+        fi
+        "$cn_bin" "${cnargs[@]}" -- "$url" || rc=$?
+        if (( rc == 0 )); then
+          JOB_RESULT_PATH="$JOB_OUT_DIR"
+        fi
+      fi
+      ;;
+    site)
+      if ! command -v wget >/dev/null 2>&1; then
+        JOB_RESULT_MESSAGE="wget not found"
+        echo "$(t 'خطأ: لم يتم العثور على wget.' 'Error: wget not found.')" >&2
+        rc=2
+      else
+        wget --mirror --convert-links --adjust-extension --page-requisites --no-parent --continue \
+          --tries="$((JOB_RETRIES + 1))" --waitretry=2 --timeout=30 -P "$JOB_OUT_DIR" -- "$url" || rc=$?
+        if (( rc == 0 )); then
+          JOB_RESULT_PATH="$JOB_OUT_DIR"
+        fi
+      fi
+      ;;
+    git)
+      if ! command -v git >/dev/null 2>&1; then
+        JOB_RESULT_MESSAGE="git not found"
+        echo "$(t 'خطأ: لم يتم العثور على git.' 'Error: git not found.')" >&2
+        rc=2
+      else
+        local repo_url="${url%/}" repo_name
+        [[ "$repo_url" != *.git ]] && repo_url="${repo_url}.git"
+        repo_name="$(basename "$repo_url" .git)"
+        if [[ -d "$JOB_OUT_DIR/$repo_name/.git" ]]; then
+          git -C "$JOB_OUT_DIR/$repo_name" pull --ff-only || rc=$?
+        else
+          git clone -- "$repo_url" "$JOB_OUT_DIR/$repo_name" || rc=$?
+        fi
+        if (( rc == 0 )); then
+          JOB_RESULT_PATH="$JOB_OUT_DIR/$repo_name"
+        fi
+      fi
+      ;;
+    torrent)
+      if ! command -v aria2c >/dev/null 2>&1; then
+        JOB_RESULT_MESSAGE="aria2c not found"
+        echo "$(t 'خطأ: يلزم وجود aria2c لتحميل التورنت.' 'Error: aria2c is required for torrent downloads.')" >&2
+        rc=2
+      else
+        local -a targs=(
+          --dir="$JOB_OUT_DIR"
+          --continue=true
+          --check-integrity=true
+          --file-allocation=none
+          --bt-remove-unselected-file=true
+          --seed-time=0
+          --enable-dht=true
+          --enable-dht6=true
+          --bt-enable-lpd=true
+          --retry-wait=2
+          --max-tries="$((JOB_RETRIES + 1))"
+          --timeout=30
+          --connect-timeout=20
+        )
+        if [[ "${url,,}" =~ ^https?:// ]]; then
+          aria2c "${targs[@]}" --follow-torrent=mem -- "$url" || rc=$?
+        else
+          aria2c "${targs[@]}" -- "$url" || rc=$?
+        fi
+        if (( rc == 0 )); then
+          JOB_RESULT_PATH="$JOB_OUT_DIR"
+        fi
+      fi
+      ;;
+    udemy)
+      local ud_bin
+      if ! ud_bin="$(get_dn_udemy_bin)"; then
+        JOB_RESULT_MESSAGE="dn-udemy helper not found"
+        echo "$(t 'خطأ: لم يتم العثور على المكوّن الداخلي dn-udemy. شغّل ./install.sh لتثبيته.' 'Error: internal helper dn-udemy not found. Run ./install.sh to install it.')" >&2
+        rc=1
+      else
+        local -a uargs=(-o "$JOB_OUT_DIR")
+        [[ -n "$JOB_COOKIES" ]] && uargs+=(--cookies "$JOB_COOKIES")
+        [[ -n "$JOB_COOKIES_BROWSER" ]] && uargs+=(--cookies-from-browser "$JOB_COOKIES_BROWSER")
+        [[ -n "$JOB_FORMAT" ]] && uargs+=(--quality "$JOB_FORMAT")
+        "$ud_bin" "${uargs[@]}" -- "$url" || rc=$?
+        if (( rc == 0 )); then
+          JOB_RESULT_PATH="$JOB_OUT_DIR"
+        fi
+      fi
+      ;;
+    drm)
+      local old_out="$OUT_DIR"
+      local work_sdir="$OUT_DIR/.dn-get-work-$(hash_id "$url")"
+      mkdir -p "$work_sdir"
+      local -a dargs=()
+      [[ -n "$JOB_COOKIES" ]] && dargs+=(--cookies "$JOB_COOKIES")
+      [[ -n "$JOB_COOKIES_BROWSER" ]] && dargs+=(--cookies-from-browser "$JOB_COOKIES_BROWSER")
+      OUT_DIR="$JOB_OUT_DIR"
+      run_dn_drm "$work_sdir" "$url" "$JOB_FORMAT" "${dargs[@]}" || rc=$?
+      OUT_DIR="$old_out"
+      if (( rc == 0 )); then
+        rm -rf -- "$work_sdir"
+        JOB_RESULT_PATH="$JOB_OUT_DIR"
+      fi
+      ;;
+    *)
+      JOB_RESULT_MESSAGE="invalid mode"
+      echo "$(t 'وضع غير صالح:' 'Invalid mode:') $effective_mode" >&2
+      rc=2
+      ;;
+  esac
+
+  if (( rc == 0 )); then
+    JOB_RESULT_STATUS="ok"
+    if [[ -n "$JOB_SEEN_FILE" ]]; then
+      seen_url_add "$JOB_SEEN_FILE" "$url"
+    fi
+    echo "$(t 'تم:' 'Done:') $url"
+  else
+    JOB_RESULT_STATUS="failed"
+    if (( rc != 2 && rc != 130 )); then
+      rc=1
+    fi
+    echo "$(t 'فشل:' 'Failed:') $url (rc=$rc)" >&2
+  fi
+  return "$rc"
+}
+
+parse_download_options() {
+  local allow_inputs="$1"
+  shift
+  PARSED_URLS=()
+  PARSED_INPUTS=()
+  PARSED_HELP=0
+  CMD_FAIL_FAST=0
+  CMD_REPORT_FILE=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help)
+        PARSED_HELP=1
+        return 0
+        ;;
+      -o|--out|--out-dir|--output-dir)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار -o يتطلب مسار مجلد.' 'Error: -o requires a directory path.')" >&2
+          return 2
+        fi
+        JOB_OUT_DIR="$2"
+        JOB_OUT_SET=1
+        shift 2
+        ;;
+      -m|--mode)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار --mode يتطلب قيمة.' 'Error: --mode requires a value.')" >&2
+          return 2
+        fi
+        JOB_MODE="${2,,}"
+        shift 2
+        ;;
+      --video) JOB_MODE="video"; shift ;;
+      --audio) JOB_MODE="audio"; shift ;;
+      --file|--direct) JOB_MODE="file"; shift ;;
+      --site) JOB_MODE="site"; shift ;;
+      --git) JOB_MODE="git"; shift ;;
+      --torrent) JOB_MODE="torrent"; shift ;;
+      -f|--format)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار -f يتطلب قيمة صيغة.' 'Error: -f requires a format value.')" >&2
+          return 2
+        fi
+        JOB_FORMAT="$2"
+        JOB_FORMAT_SET=1
+        shift 2
+        ;;
+      --audio-format)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --audio-format يتطلب قيمة.' 'Error: --audio-format requires a value.')" >&2
+          return 2
+        fi
+        JOB_AUDIO_FORMAT="$2"
+        JOB_AUDIO_FORMAT_SET=1
+        shift 2
+        ;;
+      --playlist) JOB_PLAYLIST=1; JOB_PLAYLIST_SET=1; shift ;;
+      --no-playlist) JOB_PLAYLIST=0; JOB_PLAYLIST_SET=1; shift ;;
+      --subs|--subtitles) JOB_SUBS=1; JOB_SUBS_SET=1; shift ;;
+      --no-subs) JOB_SUBS=0; JOB_SUBS_SET=1; shift ;;
+      --sub-langs)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --sub-langs يتطلب قيمة.' 'Error: --sub-langs requires a value.')" >&2
+          return 2
+        fi
+        JOB_SUB_LANGS="$2"
+        shift 2
+        ;;
+      --cookies)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --cookies يتطلب مسار ملف.' 'Error: --cookies requires a file path.')" >&2
+          return 2
+        fi
+        JOB_COOKIES="$(expand_home_path "$2")"
+        JOB_COOKIES_SET=1
+        shift 2
+        ;;
+      --cookies-from-browser)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --cookies-from-browser يتطلب اسم متصفح.' 'Error: --cookies-from-browser requires a browser name.')" >&2
+          return 2
+        fi
+        JOB_COOKIES_BROWSER="$2"
+        JOB_BROWSER_SET=1
+        shift 2
+        ;;
+      --proxy)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --proxy يتطلب رابط وكيل.' 'Error: --proxy requires a proxy URL.')" >&2
+          return 2
+        fi
+        JOB_PROXY="$2"
+        JOB_PROXY_SET=1
+        shift 2
+        ;;
+      --retries)
+        if [[ ! "${2:-}" =~ ^[0-9]+$ ]]; then
+          echo "$(t 'خطأ: --retries يتطلب رقماً صحيحاً.' 'Error: --retries requires an integer.')" >&2
+          return 2
+        fi
+        JOB_RETRIES="$2"
+        JOB_RETRIES_SET=1
+        shift 2
+        ;;
+      --seen)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --seen يتطلب مسار ملف.' 'Error: --seen requires a file path.')" >&2
+          return 2
+        fi
+        JOB_SEEN_FILE="$(expand_home_path "$2")"
+        shift 2
+        ;;
+      --download-archive|--ytdlp-archive|--archive)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --download-archive يتطلب مسار ملف.' 'Error: --download-archive requires a file path.')" >&2
+          return 2
+        fi
+        JOB_YTDLP_ARCHIVE="$(expand_home_path "$2")"
+        shift 2
+        ;;
+      --dry-run|-n)
+        JOB_DRY_RUN=1
+        shift
+        ;;
+      --json|-j)
+        JOB_JSON=1
+        shift
+        ;;
+      --fail-fast)
+        if (( allow_inputs == 0 )); then
+          echo "$(t 'خيار غير معروف:' 'Unknown option:') $1" >&2
+          return 2
+        fi
+        CMD_FAIL_FAST=1
+        shift
+        ;;
+      --report)
+        if (( allow_inputs == 0 )); then
+          echo "$(t 'خيار غير معروف:' 'Unknown option:') $1" >&2
+          return 2
+        fi
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --report يتطلب مسار ملف.' 'Error: --report requires a file path.')" >&2
+          return 2
+        fi
+        CMD_REPORT_FILE="$(expand_home_path "$2")"
+        shift 2
+        ;;
+      -i|--input|--from-file|--urls-from)
+        if (( allow_inputs == 0 )); then
+          echo "$(t 'خيار غير معروف:' 'Unknown option:') $1" >&2
+          return 2
+        fi
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار -i يتطلب مسار ملف.' 'Error: -i requires a file path.')" >&2
+          return 2
+        fi
+        PARSED_INPUTS+=("$(expand_home_path "$2")")
+        shift 2
+        ;;
+      --)
+        shift
+        while (( $# > 0 )); do
+          PARSED_URLS+=("$(sanitize_url "$1")")
+          shift
+        done
+        break
+        ;;
+      -*)
+        echo "$(t 'خيار غير معروف:' 'Unknown option:') $1" >&2
+        return 2
+        ;;
+      *)
+        PARSED_URLS+=("$(sanitize_url "$1")")
+        shift
+        ;;
+    esac
+  done
+
+  case "$JOB_MODE" in
+    auto|file|video|audio|web|cn|site|git|torrent|udemy|drm) ;;
+    *)
+      echo "$(t 'وضع غير صالح:' 'Invalid mode:') $JOB_MODE" >&2
+      return 2
+      ;;
+  esac
+  JOB_OUT_DIR="$(expand_home_path "$JOB_OUT_DIR")"
+  JOB_COOKIES="$(expand_home_path "$JOB_COOKIES")"
+  JOB_SEEN_FILE="$(expand_home_path "$JOB_SEEN_FILE")"
+  JOB_YTDLP_ARCHIVE="$(expand_home_path "$JOB_YTDLP_ARCHIVE")"
+  if [[ -n "$JOB_COOKIES" && ! -f "$JOB_COOKIES" ]]; then
+    echo "$(t 'خطأ: ملف الكوكيز غير موجود:' 'Error: cookies file not found:') $JOB_COOKIES" >&2
+    return 2
+  fi
+  return 0
+}
+
+read_batch_stream() {
+  local raw u m f
+  while IFS= read -r raw || [[ -n "$raw" ]]; do
+    raw="${raw%$'\r'}"
+    if [[ "$raw" =~ ^[[:space:]]*$ || "$raw" =~ ^[[:space:]]*# ]]; then
+      continue
+    fi
+    u="$raw"
+    m=""
+    f=""
+    if [[ "$raw" == *$'\t'* ]]; then
+      IFS=$'\t' read -r u m f _ <<< "$raw"
+    fi
+    u="$(sanitize_url "$(trim_ws "$u")")"
+    m="$(trim_ws "$m")"
+    f="$(trim_ws "$f")"
+    [[ -z "$u" ]] && continue
+    BATCH_URLS+=("$u")
+    BATCH_MODES+=("${m,,}")
+    BATCH_FMTS+=("$f")
+  done
+}
+
+usage_get() {
+  cat <<'EOF'
+Usage: dn get "<url>" [options]
+One-shot non-interactive download. Auto-detects direct files, known video/music sites,
+websites, git repositories, torrents, Udemy and DRM targets. Use --mode to force a mode.
+Options:
+  -o, --out, --out-dir DIR      Output directory
+  -m, --mode MODE               auto|file|video|audio|web|cn|site|git|torrent|udemy|drm
+      --video/--audio/--file/--site/--git/--torrent
+  -f, --format FORMAT           yt-dlp video format selector
+      --audio-format FMT        Audio format for --audio (default: mp3)
+      --playlist / --no-playlist
+      --subs / --no-subs        Write and embed subtitles (video mode)
+      --sub-langs LANGS         Subtitle languages (e.g. en,ar)
+      --cookies FILE            Netscape cookies file
+      --cookies-from-browser B  Use browser cookies (firefox/chrome/chromium/brave/edge)
+      --proxy URL               Proxy for yt-dlp
+      --retries N               Retry attempts
+      --seen FILE               Skip URLs already recorded as downloaded; append successes
+      --download-archive FILE   yt-dlp native download archive
+  -n, --dry-run                 Print the resolved mode and target without downloading
+  -j, --json                    Print a machine-readable JSON result on stdout
+  -h, --help                    Show this help
+EOF
+}
+
+usage_batch() {
+  cat <<'EOF'
+Usage: dn batch [options] [url...]
+Download many URLs robustly. URLs come from arguments and/or input files.
+Input file format: one URL per line; blank lines and # comments are ignored.
+Optional per-line TSV overrides: URL<TAB>mode<TAB>format
+Options:
+  -i, --input, --from-file FILE Read URLs from a file (repeatable; use - for stdin)
+  -o, --out, --out-dir DIR      Output directory
+  -m, --mode MODE               Default mode: auto|file|video|audio|web|cn|site|git|torrent|udemy|drm
+      --video/--audio/--file/--site/--git/--torrent
+  -f, --format FORMAT           Default video format selector
+      --audio-format FMT        Audio format for audio mode (default: mp3)
+      --playlist / --no-playlist
+      --subs / --no-subs / --sub-langs LANGS
+      --cookies FILE / --cookies-from-browser B
+      --proxy URL / --retries N
+      --seen FILE               Skip URLs in this list; append successes
+      --download-archive FILE   yt-dlp native download archive
+      --fail-fast               Stop at the first failed item
+      --report FILE             Write a JSON report to FILE
+  -n, --dry-run                 Plan all items without downloading
+  -j, --json                    Print JSON report on stdout (per-item logs go to stderr)
+  -h, --help                    Show this help
+EOF
+}
+
+run_get_command() {
+  reset_job_defaults
+  local parse_rc=0
+  parse_download_options 0 "$@" || parse_rc=$?
+  if (( PARSED_HELP == 1 )); then
+    usage_get
+    return 0
+  fi
+  if (( parse_rc != 0 )); then
+    usage_get >&2
+    return "$parse_rc"
+  fi
+  if (( ${#PARSED_URLS[@]} != 1 )); then
+    echo "$(t 'الاستخدام: dn get "<رابط>" [خيارات]' 'Usage: dn get "<url>" [options]')" >&2
+    return 2
+  fi
+  local url="${PARSED_URLS[0]}"
+  if [[ -z "$url" ]]; then
+    echo "$(t 'خطأ: الرابط فارغ.' 'Error: URL is empty.')" >&2
+    return 2
+  fi
+  local json_redirect=0
+  if (( JOB_JSON == 1 )); then
+    exec 3>&1 1>&2
+    json_redirect=1
+  fi
+  local rc=0
+  execute_download_job "$url" || rc=$?
+  if (( json_redirect == 1 )); then
+    exec 1>&3 3>&-
+    emit_job_json "$rc" "$url"
+  fi
+  return "$rc"
+}
+
+run_batch_command() {
+  reset_job_defaults
+  local parse_rc=0
+  parse_download_options 1 "$@" || parse_rc=$?
+  if (( PARSED_HELP == 1 )); then
+    usage_batch
+    return 0
+  fi
+  if (( parse_rc != 0 )); then
+    usage_batch >&2
+    return "$parse_rc"
+  fi
+
+  local -a BATCH_URLS=() BATCH_MODES=() BATCH_FMTS=()
+  local u f
+  for u in "${PARSED_URLS[@]}"; do
+    [[ -n "$u" ]] || continue
+    BATCH_URLS+=("$u")
+    BATCH_MODES+=("")
+    BATCH_FMTS+=("")
+  done
+  for f in "${PARSED_INPUTS[@]}"; do
+    if [[ "$f" == "-" ]]; then
+      read_batch_stream
+    else
+      if [[ ! -f "$f" ]]; then
+        echo "$(t 'خطأ: ملف الإدخال غير موجود:' 'Error: input file not found:') $f" >&2
+        return 2
+      fi
+      read_batch_stream < "$f"
+    fi
+  done
+
+  if (( ${#BATCH_URLS[@]} == 0 )); then
+    echo "$(t 'الاستخدام: dn batch [خيارات] [روابط...] أو -i ملف' 'Usage: dn batch [options] [url...] or -i FILE')" >&2
+    return 2
+  fi
+
+  local -a u_urls=() u_modes=() u_fmts=()
+  local -A seen_keys=()
+  local key i
+  for (( i = 0; i < ${#BATCH_URLS[@]}; i++ )); do
+    u="${BATCH_URLS[$i]}"
+    [[ -n "$u" ]] || continue
+    key="${u}"$'\x1f'"${BATCH_MODES[$i]}"$'\x1f'"${BATCH_FMTS[$i]}"
+    if [[ -n "${seen_keys[$key]:-}" ]]; then
+      continue
+    fi
+    seen_keys["$key"]=1
+    u_urls+=("$u")
+    u_modes+=("${BATCH_MODES[$i]}")
+    u_fmts+=("${BATCH_FMTS[$i]}")
+  done
+  if (( ${#u_urls[@]} == 0 )); then
+    echo "$(t 'لا توجد روابط صالحة في الدفعة.' 'No valid URLs in batch.')" >&2
+    return 2
+  fi
+  BATCH_URLS=("${u_urls[@]}")
+  BATCH_MODES=("${u_modes[@]}")
+  BATCH_FMTS=("${u_fmts[@]}")
+
+  local json_redirect=0
+  if (( JOB_JSON == 1 )); then
+    exec 3>&1 1>&2
+    json_redirect=1
+  fi
+
+  local results_file
+  results_file="$(mktemp)"
+  local total=${#BATCH_URLS[@]} processed=0 ok=0 failed=0 skipped=0 planned=0
+  local old_mode old_fmt mode_override fmt_override status rc=0
+  for (( i = 0; i < total; i++ )); do
+    u="${BATCH_URLS[$i]}"
+    mode_override="${BATCH_MODES[$i]}"
+    fmt_override="${BATCH_FMTS[$i]}"
+    old_mode="$JOB_MODE"
+    old_fmt="$JOB_FORMAT"
+    if [[ -n "$mode_override" ]]; then
+      JOB_MODE="$mode_override"
+    fi
+    if [[ -n "$fmt_override" ]]; then
+      JOB_FORMAT="$fmt_override"
+    fi
+    processed=$((processed + 1))
+    rc=0
+    case "$JOB_MODE" in
+      auto|file|video|audio|web|cn|spotify|site|git|torrent|udemy|drm)
+        execute_download_job "$u" || rc=$?
+        ;;
+      *)
+        JOB_RESULT_STATUS="failed"
+        JOB_RESULT_MODE="$JOB_MODE"
+        JOB_RESULT_KIND=""
+        JOB_RESULT_PATH=""
+        JOB_RESULT_MESSAGE="invalid mode"
+        echo "$(t 'وضع غير صالح:' 'Invalid mode:') $JOB_MODE" >&2
+        rc=2
+        ;;
+    esac
+    status="$JOB_RESULT_STATUS"
+    [[ -n "$status" ]] || status="failed"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$u" "$status" "$rc" "$JOB_RESULT_MODE" "$JOB_RESULT_KIND" "$JOB_RESULT_PATH" "$JOB_OUT_DIR" >> "$results_file"
+    case "$status" in
+      ok) ok=$((ok + 1)) ;;
+      skipped) skipped=$((skipped + 1)) ;;
+      planned) planned=$((planned + 1)) ;;
+      *) failed=$((failed + 1)) ;;
+    esac
+    JOB_MODE="$old_mode"
+    JOB_FORMAT="$old_fmt"
+    if (( CMD_FAIL_FAST == 1 )) && [[ "$status" != "ok" && "$status" != "skipped" && "$status" != "planned" ]]; then
+      break
+    fi
+  done
+
+  if [[ -n "$CMD_REPORT_FILE" || "$JOB_JSON" == "1" ]]; then
+    if (( json_redirect == 1 )); then
+      exec 1>&3 3>&-
+      json_redirect=0
+    fi
+    python3 - "$results_file" "$total" "$processed" "$ok" "$failed" "$skipped" "$planned" "$CMD_REPORT_FILE" "$JOB_JSON" <<'PY'
+import json
+import os
+import sys
+
+results_file, total, processed, ok, failed, skipped, planned, report_file, print_json = sys.argv[1:10]
+results = []
+if os.path.exists(results_file):
+    with open(results_file, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            if not line:
+                continue
+            parts = line.split("\t")
+            while len(parts) < 7:
+                parts.append("")
+            url, status, rc, mode, kind, out_path, directory = parts[:7]
+            try:
+                rc_int = int(rc)
+            except ValueError:
+                rc_int = 1
+            results.append({
+                "url": url,
+                "status": status,
+                "exit_code": rc_int,
+                "mode": mode,
+                "kind": kind,
+                "path": out_path or None,
+                "directory": directory,
+            })
+payload = {
+    "total": int(total),
+    "processed": int(processed),
+    "ok": int(ok),
+    "failed": int(failed),
+    "skipped": int(skipped),
+    "planned": int(planned),
+    "results": results,
+}
+if report_file:
+    abs_report = os.path.abspath(report_file)
+    parent = os.path.dirname(abs_report)
+    os.makedirs(parent, exist_ok=True)
+    tmp = abs_report + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    os.replace(tmp, abs_report)
+if print_json == "1":
+    print(json.dumps(payload, ensure_ascii=False))
+PY
+  fi
+  rm -f "$results_file"
+  if (( json_redirect == 1 )); then
+    exec 1>&3 3>&-
+  fi
+  if (( JOB_JSON == 0 )); then
+    echo "$(t 'اكتملت الدفعة:' 'Batch finished:') total=$total processed=$processed ok=$ok failed=$failed skipped=$skipped planned=$planned"
+    if [[ -n "$CMD_REPORT_FILE" ]]; then
+      echo "$(t 'التقرير:' 'Report:') $CMD_REPORT_FILE"
+    fi
+  fi
+  if (( failed > 0 )); then
+    return 1
+  fi
+  return 0
+}
+
+usage_media() {
+  local kind="$1"
+  if [[ "$kind" == "video" ]]; then
+    cat <<'EOF'
+Usage: dn video "<url>" [format] [options]
+Download a single video (or playlist with --playlist). A second positional argument is
+treated as the format selector; without advanced options the interactive session/resume flow is used.
+Options:
+  -f, --format FORMAT           yt-dlp format selector (e.g. bv*+ba/b or 720)
+  -o, --out, --out-dir DIR      Output directory
+      --playlist / --no-playlist
+      --subs / --no-subs
+      --sub-langs LANGS         Subtitle languages (e.g. en,ar)
+      --cookies FILE / --cookies-from-browser B
+      --proxy URL / --retries N
+      --seen FILE               Skip URLs already downloaded; append successes
+      --announce-archive FILE, --download-archive FILE
+                                yt-dlp native download archive
+  -n, --dry-run / -j, --json
+  -h, --help
+EOF
+  else
+    cat <<'EOF'
+Usage: dn audio "<url>" [audio-format] [options]
+Extract audio from a video/playlist (default format: mp3).
+Options:
+  -f, --format FORMAT           yt-dlp format selector for source audio (default: ba/b)
+      --audio-format FMT        Output audio format: mp3|m4a|opus|flac|wav...
+  -o, --out, --out-dir DIR      Output directory
+      --playlist / --no-playlist
+      --cookies FILE / --cookies-from-browser B
+      --proxy URL / --retries N
+      --seen FILE               Skip URLs already downloaded; append successes
+      --download-archive FILE   yt-dlp native download archive
+  -n, --dry-run / -j, --json
+  -h, --help
+EOF
+  fi
+}
+
+run_media_command() {
+  local kind="$1"
+  shift
+  reset_job_defaults
+  JOB_MODE="$kind"
+  local advanced=0 pos_format="" url="" format_set=0 rc=0
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help)
+        usage_media "$kind"
+        return 0
+        ;;
+      -o|--out|--out-dir|--output-dir)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار -o يتطلب مسار مجلد.' 'Error: -o requires a directory path.')" >&2
+          return 2
+        fi
+        JOB_OUT_DIR="$2"
+        JOB_OUT_SET=1
+        advanced=1
+        shift 2
+        ;;
+      -f|--format)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: الخيار -f يتطلب قيمة.' 'Error: -f requires a value.')" >&2
+          return 2
+        fi
+        if [[ "$kind" == "audio" ]]; then
+          JOB_AUDIO_FORMAT="$2"
+          JOB_AUDIO_FORMAT_SET=1
+        else
+          JOB_FORMAT="$2"
+          JOB_FORMAT_SET=1
+        fi
+        format_set=1
+        advanced=1
+        shift 2
+        ;;
+      --audio-format)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --audio-format يتطلب قيمة.' 'Error: --audio-format requires a value.')" >&2
+          return 2
+        fi
+        JOB_AUDIO_FORMAT="$2"
+        JOB_AUDIO_FORMAT_SET=1
+        advanced=1
+        shift 2
+        ;;
+      --playlist) JOB_PLAYLIST=1; JOB_PLAYLIST_SET=1; advanced=1; shift ;;
+      --no-playlist) JOB_PLAYLIST=0; JOB_PLAYLIST_SET=1; advanced=1; shift ;;
+      --subs|--subtitles) JOB_SUBS=1; JOB_SUBS_SET=1; advanced=1; shift ;;
+      --no-subs) JOB_SUBS=0; JOB_SUBS_SET=1; advanced=1; shift ;;
+      --sub-langs)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --sub-langs يتطلب قيمة.' 'Error: --sub-langs requires a value.')" >&2
+          return 2
+        fi
+        JOB_SUB_LANGS="$2"
+        advanced=1
+        shift 2
+        ;;
+      --cookies)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --cookies يتطلب مسار ملف.' 'Error: --cookies requires a file path.')" >&2
+          return 2
+        fi
+        JOB_COOKIES="$(expand_home_path "$2")"
+        JOB_COOKIES_SET=1
+        advanced=1
+        shift 2
+        ;;
+      --cookies-from-browser)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --cookies-from-browser يتطلب اسم متصفح.' 'Error: --cookies-from-browser requires a browser name.')" >&2
+          return 2
+        fi
+        JOB_COOKIES_BROWSER="$2"
+        JOB_BROWSER_SET=1
+        advanced=1
+        shift 2
+        ;;
+      --proxy)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --proxy يتطلب رابط وكيل.' 'Error: --proxy requires a proxy URL.')" >&2
+          return 2
+        fi
+        JOB_PROXY="$2"
+        JOB_PROXY_SET=1
+        advanced=1
+        shift 2
+        ;;
+      --retries)
+        if [[ ! "${2:-}" =~ ^[0-9]+$ ]]; then
+          echo "$(t 'خطأ: --retries يتطلب رقماً صحيحاً.' 'Error: --retries requires an integer.')" >&2
+          return 2
+        fi
+        JOB_RETRIES="$2"
+        JOB_RETRIES_SET=1
+        advanced=1
+        shift 2
+        ;;
+      --seen)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --seen يتطلب مسار ملف.' 'Error: --seen requires a file path.')" >&2
+          return 2
+        fi
+        JOB_SEEN_FILE="$(expand_home_path "$2")"
+        advanced=1
+        shift 2
+        ;;
+      --download-archive|--ytdlp-archive|--archive|--announce-archive)
+        if [[ -z "${2:-}" ]]; then
+          echo "$(t 'خطأ: --download-archive يتطلب مسار ملف.' 'Error: --download-archive requires a file path.')" >&2
+          return 2
+        fi
+        JOB_YTDLP_ARCHIVE="$(expand_home_path "$2")"
+        advanced=1
+        shift 2
+        ;;
+      --dry-run|-n) JOB_DRY_RUN=1; advanced=1; shift ;;
+      --json|-j) JOB_JSON=1; advanced=1; shift ;;
+      --)
+        shift
+        while (( $# > 0 )); do
+          if [[ -z "$url" ]]; then
+            url="$(sanitize_url "$1")"
+          elif [[ -z "$pos_format" ]]; then
+            pos_format="$1"
+          else
+            echo "$(t 'عدد وسائط غير صالح.' 'Too many arguments.')" >&2
+            return 2
+          fi
+          shift
+        done
+        break
+        ;;
+      -*)
+        echo "$(t 'خيار غير معروف:' 'Unknown option:') $1" >&2
+        return 2
+        ;;
+      *)
+        if [[ -z "$url" ]]; then
+          url="$(sanitize_url "$1")"
+        elif [[ -z "$pos_format" ]]; then
+          pos_format="$1"
+        else
+          echo "$(t 'عدد وسائط غير صالح.' 'Too many arguments.')" >&2
+          return 2
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "$url" ]]; then
+    if [[ "$kind" == "video" ]]; then
+      echo "$(t 'الاستخدام: dn video "<رابط>" [صيغة]' 'Usage: dn video "<url>" [format]')" >&2
+    else
+      echo "$(t 'الاستخدام: dn audio "<رابط>"' 'Usage: dn audio "<url>"')" >&2
+    fi
+    return 2
+  fi
+  if [[ -n "$pos_format" && "$format_set" == "1" ]]; then
+    echo "$(t 'خطأ: تم تحديد الصيغة مرتين.' 'Error: format specified twice.')" >&2
+    return 2
+  fi
+  if [[ -n "$pos_format" ]]; then
+    if [[ "$kind" == "audio" ]]; then
+      JOB_AUDIO_FORMAT="$pos_format"
+      JOB_AUDIO_FORMAT_SET=1
+      advanced=1
+    else
+      JOB_FORMAT="$pos_format"
+      JOB_FORMAT_SET=1
+    fi
+  fi
+  JOB_OUT_DIR="$(expand_home_path "$JOB_OUT_DIR")"
+  if [[ -n "$JOB_COOKIES" ]]; then
+    JOB_COOKIES="$(expand_home_path "$JOB_COOKIES")"
+    if [[ ! -f "$JOB_COOKIES" ]]; then
+      echo "$(t 'خطأ: ملف الكوكيز غير موجود:' 'Error: cookies file not found:') $JOB_COOKIES" >&2
+      return 2
+    fi
+  fi
+  if [[ -n "$JOB_SEEN_FILE" ]]; then
+    JOB_SEEN_FILE="$(expand_home_path "$JOB_SEEN_FILE")"
+  fi
+  if [[ -n "$JOB_YTDLP_ARCHIVE" ]]; then
+    JOB_YTDLP_ARCHIVE="$(expand_home_path "$JOB_YTDLP_ARCHIVE")"
+  fi
+
+  if (( advanced == 0 )); then
+    local sid
+    if [[ "$kind" == "video" ]]; then
+      local vfmt="$pos_format"
+      sid="$(hash_id "video:$url")"
+      if [[ -n "$vfmt" ]]; then
+        mkdir -p "$SESSIONS_DIR/$sid"
+        printf '%s\n%s\n%s\n%s\n' "video" "$url" "$(date -Iseconds)" "$vfmt" > "$SESSIONS_DIR/$sid/meta"
+      fi
+      run_session "$sid" "video" "$url"
+      return $?
+    else
+      sid="$(hash_id "audio:$url")"
+      run_session "$sid" "audio" "$url"
+      return $?
+    fi
+  fi
+
+  local json_redirect=0
+  if (( JOB_JSON == 1 )); then
+    exec 3>&1 1>&2
+    json_redirect=1
+  fi
+  execute_download_job "$url" || rc=$?
+  if (( json_redirect == 1 )); then
+    exec 1>&3 3>&-
+    emit_job_json "$rc" "$url"
+  fi
+  return "$rc"
+}
+
+# ---------------- Info / Config / Doctor ----------------
+CONFIG_KEYS=(out_dir retries connections split format audio_format playlist subs cookies_file cookies_from_browser proxy seen_file download_archive)
+PROFILE_KEYS=(out_dir format audio_format playlist subs cookies_file cookies_from_browser proxy retries)
+
+run_site_config_command() {
+  local json="${1:-0}"
+  shift || true
+  python3 - "$SITES_FILE" "$json" "${1:-list}" "${@:2}" <<'PY'
+import json
+import os
+import re
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+sites_path, json_mode, sub = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+rest = sys.argv[4:]
+KEYS = ["out_dir", "format", "audio_format", "playlist", "subs", "cookies_file", "cookies_from_browser", "proxy", "retries"]
+
+
+def fail(message, code=2):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def emit(payload, human_lines):
+    if json_mode:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for line in human_lines:
+            print(line)
+
+
+def expand_user(value):
+    if value == "~":
+        return os.path.expanduser("~")
+    if value.startswith("~/"):
+        return os.path.join(os.path.expanduser("~"), value[2:])
+    return value
+
+
+def norm_domain(raw):
+    value = str(raw or "").strip().lower()
+    if not value:
+        raise ValueError("empty domain")
+    if "://" in value:
+        value = urlsplit(value).hostname or ""
+    else:
+        value = value.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if "@" in value:
+            value = value.rsplit("@", 1)[1]
+        if value.startswith("["):
+            value = value.split("]", 1)[0].lstrip("[")
+        elif ":" in value:
+            value = value.split(":", 1)[0]
+    value = value.rstrip(".")
+    if value.startswith("www."):
+        value = value[4:]
+    if not value or not re.fullmatch(r"[a-z0-9._-]+", value):
+        raise ValueError("invalid domain")
+    return value
+
+
+def norm_value(key, raw):
+    value = str(raw)
+    if any(ch in value for ch in ("\n", "\r", "\t")):
+        raise ValueError("value contains control characters")
+    stripped = value.strip()
+    if key == "out_dir":
+        if not stripped:
+            raise ValueError("out_dir cannot be empty")
+        return expand_user(stripped)
+    if key == "cookies_file":
+        return expand_user(stripped) if stripped else ""
+    if key == "retries":
+        if not re.fullmatch(r"[0-9]+", stripped):
+            raise ValueError("retries must be a non-negative integer")
+        return stripped
+    if key in ("playlist", "subs"):
+        low = stripped.lower()
+        if low in ("1", "true", "yes", "on"):
+            return "1"
+        if low in ("0", "false", "no", "off"):
+            return "0"
+        raise ValueError(f"{key} must be true/false or 1/0")
+    if key in ("format", "audio_format"):
+        if not stripped:
+            raise ValueError(f"{key} cannot be empty")
+        return stripped
+    if key in ("cookies_from_browser", "proxy"):
+        return stripped
+    raise ValueError(f"unknown profile key: {key}")
+
+
+def load_sites():
+    try:
+        with open(sites_path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        fail(f"error reading {sites_path}: {exc}", 1)
+    if not isinstance(data, dict):
+        fail(f"error reading {sites_path}: top-level JSON must be an object", 1)
+    return data
+
+
+def save_sites(data):
+    directory = os.path.dirname(os.path.abspath(sites_path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".sites.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, sites_path)
+    except Exception as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        fail(f"could not write {sites_path}: {exc}", 1)
+
+
+def find_domain(data, raw):
+    needle = norm_domain(raw)
+    if needle in data:
+        return needle
+    for key in data:
+        try:
+            if norm_domain(key) == needle:
+                return key
+        except ValueError:
+            continue
+    return None
+
+
+def usage():
+    print(
+        "Usage: dn config site [list|show DOMAIN|set DOMAIN KEY VALUE|unset DOMAIN KEY|keys|path] [--json]\n"
+        f"Profile keys: {', '.join(KEYS)}\n"
+        "Examples:\n"
+        "  dn config site set pornhub.com cookies_from_browser auto\n"
+        "  dn config site set pornhub.com format bv*[height<=1080]+ba/b\n"
+        "  dn config site set pornhub.com out_dir ~/Videos/PH\n"
+        "  dn config site show pornhub.com\n"
+        "  dn config site list",
+        file=sys.stderr if sub not in ("-h", "--help", "help") else sys.stdout,
+    )
+
+
+if sub in ("-h", "--help", "help"):
+    usage()
+    sys.exit(0)
+if sub == "path":
+    emit({"sites_file": sites_path}, [sites_path])
+    sys.exit(0)
+if sub == "keys":
+    emit({"keys": KEYS}, KEYS)
+    sys.exit(0)
+if sub == "list":
+    data = load_sites()
+    lines = [f"sites_file={sites_path}"]
+    for domain in sorted(data):
+        values = data[domain]
+        if not isinstance(values, dict):
+            continue
+        lines.append(f"[{domain}]")
+        for key in KEYS:
+            if key in values:
+                lines.append(f"{key}={values[key]}")
+    if len(lines) == 1:
+        lines.append("(no site profiles)")
+    emit({"sites_file": sites_path, "sites": data}, lines)
+    sys.exit(0)
+if sub == "show":
+    if len(rest) < 1:
+        fail("Usage: dn config site show DOMAIN")
+    try:
+        data = load_sites()
+        key = find_domain(data, rest[0])
+    except ValueError as exc:
+        fail(str(exc))
+    if key is None:
+        fail(f"site profile not found: {rest[0]}", 1)
+    values = data.get(key) if isinstance(data.get(key), dict) else {}
+    lines = [f"domain={key}"]
+    for name in KEYS:
+        if name in values:
+            lines.append(f"{name}={values[name]}")
+    emit({"sites_file": sites_path, "domain": key, "values": values}, lines)
+    sys.exit(0)
+if sub == "set":
+    if len(rest) < 3:
+        fail("Usage: dn config site set DOMAIN KEY VALUE")
+    try:
+        domain = norm_domain(rest[0])
+        key = rest[1].strip().lower()
+        if key not in KEYS:
+            raise ValueError(f"unknown profile key: {key}")
+        value = norm_value(key, rest[2])
+    except ValueError as exc:
+        fail(str(exc))
+    data = load_sites()
+    existing = find_domain(data, domain)
+    if existing is not None and existing != domain:
+        data[domain] = data.pop(existing)
+    profile = data.get(domain)
+    if not isinstance(profile, dict):
+        profile = {}
+        data[domain] = profile
+    profile[key] = value
+    save_sites(data)
+    emit(
+        {"sites_file": sites_path, "domain": domain, "key": key, "value": value, "values": profile},
+        [f"{domain}.{key}={value}"],
+    )
+    sys.exit(0)
+if sub == "unset":
+    if len(rest) < 2:
+        fail("Usage: dn config site unset DOMAIN KEY")
+    try:
+        data = load_sites()
+        key = find_domain(data, rest[0])
+    except ValueError as exc:
+        fail(str(exc))
+    name = rest[1].strip().lower()
+    if name not in KEYS:
+        fail(f"unknown profile key: {name}")
+    if key is None:
+        fail(f"site profile not found: {rest[0]}", 1)
+    profile = data.get(key)
+    if isinstance(profile, dict):
+        profile.pop(name, None)
+        if not profile:
+            data.pop(key, None)
+    save_sites(data)
+    emit(
+        {"sites_file": sites_path, "unset": f"{key}.{name}", "domain": key, "key": name},
+        [f"unset {key}.{name}"],
+    )
+    sys.exit(0)
+usage()
+sys.exit(2)
+PY
+}
+
+config_key_valid() {
+  local key="$1" k
+  for k in "${CONFIG_KEYS[@]}"; do
+    if [[ "$k" == "$key" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+config_get_cfg() {
+  case "$1" in
+    out_dir) printf '%s' "$CFG_OUT_DIR" ;;
+    retries) printf '%s' "$CFG_RETRIES" ;;
+    connections) printf '%s' "$CFG_CONNECTIONS" ;;
+    split) printf '%s' "$CFG_SPLIT" ;;
+    format) printf '%s' "$CFG_FORMAT" ;;
+    audio_format) printf '%s' "$CFG_AUDIO_FORMAT" ;;
+    playlist) printf '%s' "$CFG_PLAYLIST" ;;
+    subs) printf '%s' "$CFG_SUBS" ;;
+    cookies_file) printf '%s' "$CFG_COOKIES_FILE" ;;
+    cookies_from_browser) printf '%s' "$CFG_COOKIES_FROM_BROWSER" ;;
+    proxy) printf '%s' "$CFG_PROXY" ;;
+    seen_file) printf '%s' "$CFG_SEEN_FILE" ;;
+    download_archive) printf '%s' "$CFG_DOWNLOAD_ARCHIVE" ;;
+    *) return 1 ;;
+  esac
+}
+
+config_set_cfg() {
+  case "$1" in
+    out_dir) CFG_OUT_DIR="$2" ;;
+    retries) CFG_RETRIES="$2" ;;
+    connections) CFG_CONNECTIONS="$2" ;;
+    split) CFG_SPLIT="$2" ;;
+    format) CFG_FORMAT="$2" ;;
+    audio_format) CFG_AUDIO_FORMAT="$2" ;;
+    playlist) CFG_PLAYLIST="$2" ;;
+    subs) CFG_SUBS="$2" ;;
+    cookies_file) CFG_COOKIES_FILE="$2" ;;
+    cookies_from_browser) CFG_COOKIES_FROM_BROWSER="$2" ;;
+    proxy) CFG_PROXY="$2" ;;
+    seen_file) CFG_SEEN_FILE="$2" ;;
+    download_archive) CFG_DOWNLOAD_ARCHIVE="$2" ;;
+    *) return 1 ;;
+  esac
+}
+
+config_effective_value() {
+  case "$1" in
+    out_dir) printf '%s' "$OUT_DIR" ;;
+    retries) printf '%s' "$DN_RETRIES" ;;
+    connections) printf '%s' "$DN_CONNECTIONS" ;;
+    split) printf '%s' "$DN_SPLIT" ;;
+    format) printf '%s' "$DN_FORMAT" ;;
+    audio_format) printf '%s' "$DN_AUDIO_FORMAT" ;;
+    playlist) printf '%s' "$DN_PLAYLIST" ;;
+    subs) printf '%s' "$DN_SUBS" ;;
+    cookies_file) printf '%s' "$DN_COOKIES_FILE" ;;
+    cookies_from_browser) printf '%s' "$DN_COOKIES_FROM_BROWSER" ;;
+    proxy) printf '%s' "$DN_PROXY" ;;
+    seen_file) printf '%s' "$DN_SEEN_FILE" ;;
+    download_archive) printf '%s' "$DN_DOWNLOAD_ARCHIVE" ;;
+    *) return 1 ;;
+  esac
+}
+
+config_normalize_value() {
+  local key="$1" val="$2"
+  if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+    return 1
+  fi
+  case "$key" in
+    out_dir)
+      [[ -n "$val" ]] || return 1
+      expand_home_path "$val"
+      ;;
+    retries)
+      [[ "$val" =~ ^[0-9]+$ ]] || return 1
+      printf '%s' "$val"
+      ;;
+    connections|split)
+      [[ "$val" =~ ^[1-9][0-9]*$ ]] || return 1
+      printf '%s' "$val"
+      ;;
+    format|audio_format)
+      [[ -n "$val" ]] || return 1
+      printf '%s' "$val"
+      ;;
+    playlist|subs)
+      case "${val,,}" in
+        1|true|yes|on) printf '1' ;;
+        0|false|no|off) printf '0' ;;
+        *) return 1 ;;
+      esac
+      ;;
+    cookies_file|seen_file|download_archive)
+      if [[ -n "$val" ]]; then
+        expand_home_path "$val"
+      fi
+      ;;
+    cookies_from_browser|proxy)
+      printf '%s' "$val"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+config_write() {
+  local dir tmp key value
+  dir="$(dirname "$DN_CONFIG_FILE")"
+  mkdir -p "$dir"
+  tmp="$(mktemp "$dir/.dn.conf.XXXXXX")" || return 1
+  chmod 600 "$tmp" 2>/dev/null || true
+  {
+    printf '# dn configuration (managed by: dn config set|unset)\n'
+    for key in "${CONFIG_KEYS[@]}"; do
+      value="$(config_get_cfg "$key")"
+      if [[ -n "$value" ]]; then
+        printf '%s=%s\n' "$key" "$value"
+      fi
+    done
+  } > "$tmp"
+  mv -f "$tmp" "$DN_CONFIG_FILE"
+  chmod 600 "$DN_CONFIG_FILE" 2>/dev/null || true
+}
+
+config_show_json() {
+  local -a pairs=() key val
+  for key in "${CONFIG_KEYS[@]}"; do
+    val="$(config_effective_value "$key")"
+    pairs+=("$key=$val")
+  done
+  python3 - "$DN_CONFIG_FILE" "${pairs[@]}" <<'PY'
+import json
+import sys
+
+config_path = sys.argv[1]
+values = {}
+for item in sys.argv[2:]:
+    key, _, value = item.partition("=")
+    values[key] = value
+print(json.dumps({"config_file": config_path, "values": values}, ensure_ascii=False))
+PY
+}
+
+usage_config() {
+  cat <<'EOF'
+Usage: dn config [show|get KEY|set KEY VALUE|unset KEY|path|keys] [--json]
+View or edit dn settings in the dn config file.
+Keys: out_dir, retries, connections, split, format, audio_format, playlist, subs,
+      cookies_file, cookies_from_browser, proxy, seen_file, download_archive
+Site profiles: dn config site [list|show DOMAIN|set DOMAIN KEY VALUE|unset DOMAIN KEY|keys|path]
+Examples:
+  dn config show
+  dn config get out_dir
+  dn config set out_dir ~/Videos
+  dn config set retries 5
+  dn config set playlist true
+  dn config unset proxy
+  dn config path
+  dn config keys
+  dn config site set pornhub.com cookies_from_browser auto
+  dn config site set pornhub.com proxy http://127.0.0.1:8080
+  dn config site set pornhub.com out_dir ~/Videos/PH
+  dn config site set thisvid.com proxy http://127.0.0.1:8080
+  dn config site show pornhub.com
+EOF
+}
+
+run_config_command() {
+  local json=0 arg
+  local -a args=()
+  for arg in "$@"; do
+    case "$arg" in
+      --json|-j) json=1 ;;
+      -h|--help) usage_config; return 0 ;;
+      *) args+=("$arg") ;;
+    esac
+  done
+  local sub="${args[0]:-show}"
+  if [[ "$sub" == "site" || "$sub" == "sites" || "$sub" == "profile" || "$sub" == "profiles" ]]; then
+    run_site_config_command "$json" "${args[@]:1}"
+    return $?
+  fi
+  case "$sub" in
+    show)
+      if (( json == 1 )); then
+        config_show_json
+        return 0
+      fi
+      local key val
+      echo "config_file=$DN_CONFIG_FILE"
+      for key in "${CONFIG_KEYS[@]}"; do
+        val="$(config_effective_value "$key")"
+        printf '%s=%s\n' "$key" "$val"
+      done
+      return 0
+      ;;
+    path)
+      if (( json == 1 )); then
+        python3 - "$DN_CONFIG_FILE" <<'PY'
+import json
+import sys
+print(json.dumps({"config_file": sys.argv[1]}, ensure_ascii=False))
+PY
+      else
+        printf '%s\n' "$DN_CONFIG_FILE"
+      fi
+      return 0
+      ;;
+    keys)
+      if (( json == 1 )); then
+        python3 - "${CONFIG_KEYS[@]}" <<'PY'
+import json
+import sys
+print(json.dumps({"keys": sys.argv[1:]}, ensure_ascii=False))
+PY
+      else
+        printf '%s\n' "${CONFIG_KEYS[@]}"
+      fi
+      return 0
+      ;;
+    get)
+      if (( ${#args[@]} < 2 )); then
+        echo "$(t 'الاستخدام: dn config get KEY' 'Usage: dn config get KEY')" >&2
+        return 2
+      fi
+      local key="${args[1]}"
+      if ! config_key_valid "$key"; then
+        echo "$(t 'مفتاح إعداد غير معروف:' 'Unknown config key:') $key" >&2
+        return 2
+      fi
+      local val
+      val="$(config_effective_value "$key")"
+      if (( json == 1 )); then
+        python3 - "$key" "$val" <<'PY'
+import json
+import sys
+print(json.dumps({"key": sys.argv[1], "value": sys.argv[2]}, ensure_ascii=False))
+PY
+      else
+        printf '%s\n' "$val"
+      fi
+      return 0
+      ;;
+    set)
+      if (( ${#args[@]} < 3 )); then
+        echo "$(t 'الاستخدام: dn config set KEY VALUE' 'Usage: dn config set KEY VALUE')" >&2
+        return 2
+      fi
+      local key="${args[1]}" raw_value="${args[2]}" norm=""
+      if ! config_key_valid "$key"; then
+        echo "$(t 'مفتاح إعداد غير معروف:' 'Unknown config key:') $key" >&2
+        return 2
+      fi
+      if ! norm="$(config_normalize_value "$key" "$raw_value")"; then
+        echo "$(t 'قيمة غير صالحة للمفتاح' 'Invalid value for key') $key: $raw_value" >&2
+        return 2
+      fi
+      config_set_cfg "$key" "$norm"
+      if ! config_write; then
+        echo "$(t 'خطأ: تعذّر حفظ ملف الإعدادات.' 'Error: could not write config file.')" >&2
+        return 1
+      fi
+      if (( json == 1 )); then
+        python3 - "$key" "$norm" "$DN_CONFIG_FILE" <<'PY'
+import json
+import sys
+print(json.dumps({"key": sys.argv[1], "value": sys.argv[2], "config_file": sys.argv[3]}, ensure_ascii=False))
+PY
+      else
+        printf '%s=%s\n' "$key" "$norm"
+      fi
+      return 0
+      ;;
+    unset)
+      if (( ${#args[@]} < 2 )); then
+        echo "$(t 'الاستخدام: dn config unset KEY' 'Usage: dn config unset KEY')" >&2
+        return 2
+      fi
+      local key="${args[1]}"
+      if ! config_key_valid "$key"; then
+        echo "$(t 'مفتاح إعداد غير معروف:' 'Unknown config key:') $key" >&2
+        return 2
+      fi
+      config_set_cfg "$key" ""
+      if ! config_write; then
+        echo "$(t 'خطأ: تعذّر حفظ ملف الإعدادات.' 'Error: could not write config file.')" >&2
+        return 1
+      fi
+      if (( json == 1 )); then
+        python3 - "$key" "$DN_CONFIG_FILE" <<'PY'
+import json
+import sys
+print(json.dumps({"unset": sys.argv[1], "config_file": sys.argv[2]}, ensure_ascii=False))
+PY
+      else
+        printf '%s\n' "$(t 'تم إلغاء' 'Unset') $key"
+      fi
+      return 0
+      ;;
+    *)
+      echo "$(t 'أمر فرعي غير معروف:' 'Unknown config subcommand:') $sub" >&2
+      usage_config >&2
+      return 2
+      ;;
+  esac
+}
+
+run_info_command() {
+  local json=0 url="" arg
+  while (( $# > 0 )); do
+    case "$1" in
+      -h|--help)
+        cat <<'EOF'
+Usage: dn info "<url>" [--json]
+Show metadata for a video/music URL (via yt-dlp) or HTTP file info (HEAD/Range).
+Options:
+  -j, --json    Print machine-readable JSON
+  -h, --help    Show this help
+EOF
+        return 0
+        ;;
+      --json|-j) json=1; shift ;;
+      -*)
+        echo "$(t 'خيار غير معروف:' 'Unknown option:') $1" >&2
+        return 2
+        ;;
+      *)
+        if [[ -n "$url" ]]; then
+          echo "$(t 'عدد وسائط غير صالح.' 'Too many arguments.')" >&2
+          return 2
+        fi
+        url="$(sanitize_url "$1")"
+        shift
+        ;;
+    esac
+  done
+  if [[ -z "$url" ]]; then
+    echo "$(t 'الاستخدام: dn info "<رابط>" [--json]' 'Usage: dn info "<url>" [--json]')" >&2
+    return 2
+  fi
+  local kind
+  kind="$(detect_kind "$url")"
+  if [[ "$kind" == "yt" ]]; then
+    local ytdlp_bin
+    if ! ytdlp_bin="$(get_ytdlp_bin)"; then
+      echo "$(t 'خطأ: لم يتم العثور على yt-dlp. شغّل ./install.sh لتثبيته.' 'Error: yt-dlp not found. Run ./install.sh to install it.')" >&2
+      return 1
+    fi
+    local -a yargs=(--dump-single-json --skip-download --no-playlist --no-warnings)
+    if [[ -n "$DN_COOKIES_FILE" ]]; then
+      local ck
+      ck="$(expand_home_path "$DN_COOKIES_FILE")"
+      if [[ ! -f "$ck" ]]; then
+        echo "$(t 'خطأ: ملف الكوكيز غير موجود:' 'Error: cookies file not found:') $ck" >&2
+        return 2
+      fi
+      yargs+=(--cookies "$ck")
+    fi
+    if [[ -n "$DN_COOKIES_FROM_BROWSER" ]]; then
+      yargs+=(--cookies-from-browser "$DN_COOKIES_FROM_BROWSER")
+    fi
+    if [[ -n "$DN_PROXY" ]]; then
+      yargs+=(--proxy "$DN_PROXY")
+    fi
+    local meta_tmp rc=0
+    meta_tmp="$(mktemp)"
+    run_ytdlp_clean "$ytdlp_bin" "${yargs[@]}" -- "$url" > "$meta_tmp" || rc=$?
+    if (( rc != 0 )); then
+      rm -f "$meta_tmp"
+      echo "$(t 'فشل جلب بيانات الفيديو.' 'Failed to fetch video metadata.')" >&2
+      return 1
+    fi
+    if (( json == 1 )); then
+      cat "$meta_tmp"
+    else
+      python3 - "$meta_tmp" "$url" <<'PY'
+import json
+import sys
+
+path, url = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8", errors="replace") as handle:
+    data = json.load(handle)
+title = data.get("title") or data.get("fulltitle") or "(untitled)"
+uploader = data.get("uploader") or data.get("channel") or data.get("creator") or ""
+duration = data.get("duration")
+duration_s = ""
+if isinstance(duration, (int, float)) and duration >= 0:
+    total = int(duration)
+    duration_s = f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+extras = []
+if data.get("id"):
+    extras.append(f"id={data['id']}")
+if duration_s:
+    extras.append(f"duration={duration_s}")
+if data.get("upload_date"):
+    extras.append(f"upload_date={data['upload_date']}")
+if data.get("view_count") is not None:
+    extras.append(f"views={data['view_count']}")
+print(f"Title: {title}")
+print(f"URL: {data.get('webpage_url') or url}")
+if uploader:
+    print(f"Uploader: {uploader}")
+if data.get("extractor_key") or data.get("extractor"):
+    print(f"Extractor: {data.get('extractor_key') or data.get('extractor')}")
+if extras:
+    print("Info: " + " ".join(extras))
+PY
+    fi
+    rm -f "$meta_tmp"
+    return 0
+  fi
+
+  python3 - "$url" "$json" <<'PY'
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+url, json_flag = sys.argv[1], sys.argv[2]
+want_json = json_flag == "1"
+
+
+def fail(message, status=None, final_url=None):
+    payload = {"url": url, "status": status, "error": message}
+    if final_url:
+        payload["final_url"] = final_url
+    if want_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+parsed = urllib.parse.urlparse(url)
+if parsed.scheme not in ("http", "https"):
+    fail(f"unsupported URL scheme: {parsed.scheme or '(none)'}")
+
+headers = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) dn-cli/3.0",
+    "Accept": "*/*",
+}
+status = None
+final_url = url
+ctype = ""
+clen = None
+cd = ""
+error = None
+
+for method in ("HEAD", "GET"):
+    request = urllib.request.Request(
+        url,
+        headers=headers,
+        method=method,
+    )
+    if method == "GET":
+        request.add_header("Range", "bytes=0-0")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            status = response.status
+            final_url = response.geturl()
+            ctype = response.headers.get("Content-Type", "") or ""
+            clen_raw = response.headers.get("Content-Length")
+            content_range = response.headers.get("Content-Range", "") or ""
+            cd = response.headers.get("Content-Disposition", "") or ""
+            clen = None
+            if method == "GET" and "/" in content_range:
+                total = content_range.rsplit("/", 1)[-1].strip()
+                if total.isdigit():
+                    clen = int(total)
+            if clen is None and clen_raw and clen_raw.strip().isdigit():
+                clen = int(clen_raw.strip())
+            error = None
+            break
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        error = f"HTTP {exc.code} {exc.reason}"
+    except Exception as exc:
+        error = str(exc)
+
+if error is not None or status is None:
+    fail(error or "request failed", status=status, final_url=final_url)
+
+filename = ""
+if cd:
+    match = re.search(r"filename\*\s*=\s*([^']*)''([^;]+)", cd, re.IGNORECASE)
+    if match:
+        filename = urllib.parse.unquote(match.group(2).strip().strip('"'))
+    else:
+        match = re.search(r'filename\s*=\s*"?([^";]+)"?', cd, re.IGNORECASE)
+        if match:
+            filename = urllib.parse.unquote(match.group(1).strip().strip('"'))
+if not filename:
+    filename = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(final_url).path.rstrip("/")))
+if not filename:
+    filename = "download"
+
+payload = {
+    "url": url,
+    "final_url": final_url,
+    "status": status,
+    "content_type": ctype,
+    "content_length": clen,
+    "filename": filename,
+}
+if want_json:
+    print(json.dumps(payload, ensure_ascii=False))
+else:
+    print(f"URL: {url}")
+    print(f"Final URL: {final_url}")
+    print(f"Status: {status}")
+    print(f"Content-Type: {ctype or '(unknown)'}")
+    if clen is None:
+        print("Content-Length: (unknown)")
+    else:
+        print(f"Content-Length: {clen}")
+    print(f"Filename: {filename}")
+PY
+}
+
+doctor_tool_path() {
+  local name="$1"
+  if [[ "$name" == "yt-dlp" ]]; then
+    get_ytdlp_bin 2>/dev/null
+  else
+    command -v "$name" 2>/dev/null
+  fi
+}
+
+add_doctor_check() {
+  local -n _doc_names="$1" _doc_paths="$2" _doc_statuses="$3" _doc_required="$4"
+  _doc_names+=("$5")
+  _doc_paths+=("${6:-}")
+  _doc_statuses+=("$7")
+  _doc_required+=("$8")
+}
+
+usage_doctor() {
+  cat <<'EOF'
+Usage: dn doctor [--json] [--no-network]
+Check available tools, config, output directory permissions and internet connectivity.
+Options:
+  -j, --json      Print machine-readable JSON result
+      --no-network
+                  Skip the internet connectivity check
+  -h, --help      Show this help
+EOF
+}
+
+run_doctor_command() {
+  local json=0 no_network=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --json|-j) json=1 ;;
+      --no-network) no_network=1 ;;
+      -h|--help) usage_doctor; return 0 ;;
+      *)
+        echo "$(t 'خيار غير معروف:' 'Unknown option:') $arg" >&2
+        return 2
+        ;;
+    esac
+  done
+
+  local -a names=() paths=() statuses=() requireds=() issues=()
+  local spec name req p
+  for spec in "bash:1" "python3:1" "aria2c:1" "yt-dlp:1" "git:1" "ffmpeg:1" "curl:0" "wget:0" "node:0" "deno:0"; do
+    name="${spec%%:*}"
+    req="${spec##*:}"
+    p=""
+    if p="$(doctor_tool_path "$name")"; then
+      :
+    else
+      p=""
+    fi
+    if [[ -n "$p" ]]; then
+      add_doctor_check names paths statuses requireds "$name" "$p" "ok" "$req"
+    else
+      add_doctor_check names paths statuses requireds "$name" "" "missing" "$req"
+      if [[ "$req" == "1" ]]; then
+        issues+=("missing required tool: $name")
+      fi
+    fi
+  done
+  local curl_p wget_p
+  curl_p="$(doctor_tool_path curl 2>/dev/null || true)"
+  wget_p="$(doctor_tool_path wget 2>/dev/null || true)"
+  if [[ -z "$curl_p" && -z "$wget_p" ]]; then
+    issues+=("missing required tool: curl or wget")
+  fi
+
+  local helper_fn helper_name helper_path
+  for spec in "dn-cn:get_dn_cn_bin" "dn-sr:get_dn_sr_bin" "dn-udemy:get_dn_udemy_bin" "dn-drm:get_dn_drm_bin" "dn-proxy:get_dn_proxy_bin"; do
+    helper_name="${spec%%:*}"
+    helper_fn="${spec##*:}"
+    helper_path=""
+    if helper_path="$("$helper_fn" 2>/dev/null)"; then
+      add_doctor_check names paths statuses requireds "$helper_name" "$helper_path" "ok" "0"
+    else
+      add_doctor_check names paths statuses requireds "$helper_name" "" "missing" "0"
+    fi
+  done
+
+  local -a cookie_browsers=()
+  local cb
+  for cb in firefox chrome chromium brave edge; do
+    if has_browser_cookie_db "$cb"; then
+      cookie_browsers+=("$cb")
+    fi
+  done
+  if (( ${#cookie_browsers[@]} > 0 )); then
+    local cookie_list
+    cookie_list="$(IFS=,; printf '%s' "${cookie_browsers[*]}")"
+    add_doctor_check names paths statuses requireds "browser_cookies" "$cookie_list" "ok" "0"
+  else
+    add_doctor_check names paths statuses requireds "browser_cookies" "" "absent" "0"
+  fi
+
+  if [[ -f "$SITES_FILE" ]]; then
+    if [[ -r "$SITES_FILE" ]] && python3 - "$SITES_FILE" >/dev/null 2>&1 <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+if not isinstance(data, dict):
+    raise SystemExit(1)
+PY
+    then
+      add_doctor_check names paths statuses requireds "site_profiles" "$SITES_FILE" "ok" "0"
+    else
+      add_doctor_check names paths statuses requireds "site_profiles" "$SITES_FILE" "failed" "0"
+      issues+=("site profiles file is invalid or unreadable: $SITES_FILE")
+    fi
+  else
+    add_doctor_check names paths statuses requireds "site_profiles" "$SITES_FILE" "absent" "0"
+  fi
+
+  local spotify_ok=0
+  if p="$(doctor_tool_path python3 2>/dev/null || true)" && [[ -n "$p" ]] \
+    && p="$(doctor_tool_path yt-dlp 2>/dev/null || true)" && [[ -n "$p" ]] \
+    && [[ -n "$curl_p" || -n "$wget_p" ]]; then
+    spotify_ok=1
+  fi
+  if (( spotify_ok == 1 )); then
+    add_doctor_check names paths statuses requireds "spotify" "public metadata + yt-dlp (no account required)" "ok" "0"
+  else
+    add_doctor_check names paths statuses requireds "spotify" "requires python3 + curl/wget + yt-dlp" "missing" "0"
+  fi
+  local zotify_p=""
+  if zotify_p="$(get_zotify_bin 2>/dev/null)"; then
+    add_doctor_check names paths statuses requireds "spotify_direct" "$zotify_p" "ok" "0"
+  else
+    add_doctor_check names paths statuses requireds "spotify_direct" "install with: dn spotify --install-backend" "missing" "0"
+  fi
+
+  local cfg_exists=0
+  if [[ -f "$DN_CONFIG_FILE" ]]; then
+    if [[ -r "$DN_CONFIG_FILE" ]]; then
+      cfg_exists=1
+      add_doctor_check names paths statuses requireds "config" "$DN_CONFIG_FILE" "ok" "0"
+    else
+      add_doctor_check names paths statuses requireds "config" "$DN_CONFIG_FILE" "failed" "0"
+      issues+=("config file is not readable: $DN_CONFIG_FILE")
+    fi
+  else
+    add_doctor_check names paths statuses requireds "config" "$DN_CONFIG_FILE" "absent" "0"
+  fi
+
+  if [[ -d "$OUT_DIR" && -w "$OUT_DIR" ]]; then
+    add_doctor_check names paths statuses requireds "out_dir" "$OUT_DIR" "ok" "1"
+  else
+    add_doctor_check names paths statuses requireds "out_dir" "$OUT_DIR" "missing" "1"
+    issues+=("output directory is not writable: $OUT_DIR")
+  fi
+
+  local net_status="skipped" net_detail="not checked (--no-network)"
+  local net_required="0"
+  if (( no_network == 0 )); then
+    net_required="1"
+    local net_rc=0
+    if net_detail="$(python3 - <<'PY'
+import sys
+import urllib.request
+
+url = "https://example.com"
+try:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "dn-cli/3.0 doctor", "Range": "bytes=0-0"},
+        method="GET",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        print(f"HTTP {response.status} {url}")
+        sys.exit(0)
+except Exception as exc:
+    print(f"{url}: {exc}")
+    sys.exit(1)
+PY
+    )"; then
+      net_status="ok"
+    else
+      net_status="failed"
+      net_rc=$?
+      issues+=("network check failed: $net_detail")
+    fi
+  fi
+  add_doctor_check names paths statuses requireds "network" "https://example.com" "$net_status" "$net_required"
+
+  local ok=1
+  if (( ${#issues[@]} > 0 )); then
+    ok=0
+  fi
+
+  if (( json == 1 )); then
+    local -a rows=()
+    local i
+    for (( i = 0; i < ${#names[@]}; i++ )); do
+      rows+=("${names[$i]}"$'\x1f'"${paths[$i]}"$'\x1f'"${statuses[$i]}"$'\x1f'"${requireds[$i]}")
+    done
+    python3 - "$ok" "$DN_CONFIG_FILE" "$cfg_exists" "$OUT_DIR" "$net_status" "$net_detail" "${issues[@]}" --rowsep "${rows[@]}" <<'PY'
+import json
+import sys
+
+args = sys.argv[1:]
+ok = args[0] == "1"
+config_file, cfg_exists, out_dir, net_status, net_detail = args[1:6]
+idx = args.index("--rowsep")
+issues = args[6:idx]
+rows = args[idx + 1:]
+checks = {}
+for row in rows:
+    parts = row.split("\x1f")
+    if len(parts) < 4:
+        continue
+    name, path, status, required = parts[:4]
+    checks[name] = {
+        "status": status,
+        "path": path or None,
+        "required": required == "1",
+    }
+payload = {
+    "ok": ok,
+    "issues": issues,
+    "config_file": config_file,
+    "config_exists": cfg_exists == "1",
+    "out_dir": out_dir,
+    "network": {"status": net_status, "detail": net_detail},
+    "checks": checks,
+}
+print(json.dumps(payload, ensure_ascii=False, indent=2))
+PY
+  else
+    local label i
+    for (( i = 0; i < ${#names[@]}; i++ )); do
+      case "${statuses[$i]}" in
+        ok) label="OK" ;;
+        missing) label="MISSING" ;;
+        absent) label="INFO" ;;
+        skipped) label="SKIP" ;;
+        failed) label="FAIL" ;;
+        *) label="${statuses[$i]}" ;;
+      esac
+      if [[ -n "${paths[$i]}" ]]; then
+        printf '[%s] %s: %s\n' "$label" "${names[$i]}" "${paths[$i]}"
+      else
+        printf '[%s] %s\n' "$label" "${names[$i]}"
+      fi
+    done
+    echo "Config file: $DN_CONFIG_FILE ($([[ "$cfg_exists" == "1" ]] && echo present || echo absent))"
+    echo "Output dir: $OUT_DIR"
+    echo "Network: $net_status - $net_detail"
+    if (( ${#issues[@]} > 0 )); then
+      echo "Issues:"
+      local issue
+      for issue in "${issues[@]}"; do
+        echo "  - $issue"
+      done
+      echo "doctor: FAILED"
+    else
+      echo "doctor: OK"
+    fi
+  fi
+
+  if (( ok == 0 )); then
+    return 1
+  fi
+  return 0
+}
+
+download_direct_session() {
+  local url="$1" sdir="$2"
+  local -a dargs=(
+    --dir="$OUT_DIR"
+    --check-integrity=true
+    --continue=true
+    --save-session="$sdir/aria2.session"
+    --save-session-interval=10
+  )
+  [[ -f "$ARIA_CONF" ]] && dargs+=(--conf-path="$ARIA_CONF")
+  local rc=0
+  if [[ -s "$sdir/aria2.session" ]]; then
+    aria2c "${dargs[@]}" --input-file="$sdir/aria2.session" || rc=$?
+  else
+    aria2c "${dargs[@]}" -x 16 -s 16 -- "$url" || rc=$?
+  fi
+  if (( rc == 7 || rc == 130 || rc == 143 )); then
+    echo "$(t 'تم إيقاف التحميل وحفظ القسم المحمّل للفحص والاستئناف لاحقاً عبر: dn start down' 'Download paused and partial data saved. Resume with: dn start down')"
+    return "$rc"
+  elif (( rc != 0 )); then
+    rc=0
+    curl -L -C - --fail --output-dir "$OUT_DIR" -O -- "$url" \
+      || wget -c -P "$OUT_DIR" -- "$url" \
+      || rc=$?
+  fi
+  return "$rc"
+}
+
+run_session() {
+  local sid="$1"
+  local kind="$2"
+  local target
+  target="$(sanitize_url "$3")"
+  local sdir="$SESSIONS_DIR/$sid"
+
+  if [[ -z "$target" ]]; then
+    echo "$(t 'خطأ: الرابط فارغ.' 'Error: URL is empty.')" >&2
+    exit 1
+  fi
+  apply_site_profile_globals "$target" || true
+
+  local explicit_proxy=0 auto_proxy_active=0
+  if [[ -n "${DN_PROXY:-}" ]]; then
+    explicit_proxy=1
+  fi
+  if (( explicit_proxy == 0 )) && auto_proxy_enabled && is_geo_blocked_url "$target" && [[ "$kind" == "yt" || "$kind" == "video" || "$kind" == "audio" || "$kind" == "web" ]]; then
+    local session_auto_proxy="" session_browser=""
+    if [[ -n "${DN_COOKIES_FROM_BROWSER:-}" ]]; then
+      session_browser="$(resolve_cookie_browser_spec "$DN_COOKIES_FROM_BROWSER" 2>/dev/null || true)"
+    fi
+    echo "$(t 'الموقع قد يكون محجوباً جغرافياً — جلب بروكسي تلقائي وفحص الجلسة...' 'Site may be geo-blocked — fetching an auto proxy and checking the session...')" >&2
+    if session_auto_proxy="$(resolve_auto_proxy "$target" "${DN_COOKIES_FILE:-}" "$session_browser" "" "")"; then
+      if [[ "$session_auto_proxy" == "DIRECT" ]]; then
+        echo "$(t 'الموقع متاح مباشرة — بدون بروكسي.' 'Site is reachable directly — no proxy needed.')" >&2
+      elif [[ -n "$session_auto_proxy" ]]; then
+        DN_PROXY="$session_auto_proxy"
+        auto_proxy_active=1
+        echo "$(t 'تم اختيار بروكسي بعد فحص الجلسة:' 'Auto proxy selected after session check:') $DN_PROXY" >&2
+      fi
+    else
+      echo "$(t 'لم يُعثر على بروكسي تلقائي صالح — ستتم المحاولة المباشرة.' 'No valid auto proxy found — trying direct access.')" >&2
+    fi
+  fi
+
+  mkdir -p "$sdir" "$OUT_DIR"
+  local ts saved_extra=""
+  if [[ -f "$sdir/meta" ]]; then
+    ts="$(sed -n '3p' "$sdir/meta")"
+    saved_extra="$(sed -n '4p' "$sdir/meta")"
+  fi
+  [[ -z "${ts:-}" ]] && ts="$(date -Iseconds)"
+  save_meta "$sdir" "$kind" "$target" "$ts" "$saved_extra"
+  printf '%s\n' "$sid" > "$LATEST_FILE"
+
+  local -a aria_args=(
+    --dir="$OUT_DIR"
+    --check-integrity=true
+    --continue=true
+    --save-session="$sdir/aria2.session"
+    --save-session-interval=10
+  )
+  [[ -f "$ARIA_CONF" ]] && aria_args+=(--conf-path="$ARIA_CONF")
+
+  local rc=0
+  case "$kind" in
+    site)
+      wget --mirror --convert-links --adjust-extension --page-requisites --no-parent --continue \
+        -P "$OUT_DIR" -- "$target" || rc=$?
+      ;;
+    folder)
+      inspect_and_download_folder "$target" "$sdir" || rc=$?
+      ;;
+    udemy)
+      local ytdlp_bin
+      if ! ytdlp_bin="$(get_ytdlp_bin)"; then
+        echo "$(t 'خطأ: لم يتم العثور على yt-dlp. شغّل ./install.sh لتثبيته.' 'Error: yt-dlp not found. Run ./install.sh to install it.')" >&2
+        exit 1
+      fi
+      # Normalize any Udemy course/lecture URL to the root course URL so ALL sections & lectures are grabbed
+      local course_url="$target"
+      if [[ "$target" =~ ^(https?://[^/]*udemy\.com/courses?/[^/?#]+) ]]; then
+        local course_match="${BASH_REMATCH[1]}" coupon_qs=""
+        if [[ "$target" =~ [?\&]couponCode=([^&#]+) ]]; then
+          coupon_qs="?couponCode=${BASH_REMATCH[1]}"
+        elif [[ "$target" =~ [?\&]coupon=([^&#]+) ]]; then
+          coupon_qs="?coupon=${BASH_REMATCH[1]}"
+        fi
+        course_url="${course_match}/${coupon_qs}"
+      fi
+      echo "$(t 'تم اكتشاف دورة Udemy — سيتم جلب جميع الأقسام والمحاضرات تلقائياً وترتيبها في مجلدات:' 'Udemy course detected — fetching all sections & lectures sequentially into folders:')"
+      echo "  $course_url"
+
+      local udemy_bin=""
+      if udemy_bin="$(get_dn_udemy_bin)"; then
+        local -a du_args=(-o "$OUT_DIR" --archive "$sdir/udemy.archive")
+        [[ -f "$DRM_CONFIG" ]] && du_args+=(--drm-config "$DRM_CONFIG")
+        local du_cookie=""
+        local cf
+        for cf in "$BASE_DIR/cookies.txt" "$HOME/cookies.txt" "$OUT_DIR/cookies.txt"; do
+          if [[ -s "$cf" ]]; then du_cookie="$cf"; break; fi
+        done
+        [[ -n "$du_cookie" ]] && du_args+=(--cookies "$du_cookie")
+        echo "$(t 'محرك dn-udemy: فحص الـ API وتحميل المحاضرات والمرفقات (يكمل تلقائياً عند الانقطاع).' 'dn-udemy engine: API curriculum, lectures and attachments (resumes automatically).')"
+        if "$udemy_bin" "${du_args[@]}" -- "$course_url"; then
+          mark_session_done "$sid"
+          return 0
+        fi
+        echo "$(t 'تعذّر إكمال dn-udemy — التحويل إلى مسار yt-dlp الاحتياطي.' 'dn-udemy could not finish — falling back to the yt-dlp path.')" >&2
+      fi
+
+      local -a cookie_args=()
+      if [[ -s "$BASE_DIR/cookies.txt" ]]; then
+        cookie_args=(--cookies "$BASE_DIR/cookies.txt")
+        echo "$(t 'استخدام ملف الكوكيز:' 'Using cookies file:') $BASE_DIR/cookies.txt"
+      elif [[ -s "$HOME/cookies.txt" ]]; then
+        cookie_args=(--cookies "$HOME/cookies.txt")
+        echo "$(t 'استخدام ملف الكوكيز:' 'Using cookies file:') $HOME/cookies.txt"
+      elif [[ -s "$OUT_DIR/cookies.txt" ]]; then
+        cookie_args=(--cookies "$OUT_DIR/cookies.txt")
+        echo "$(t 'استخدام ملف الكوكيز:' 'Using cookies file:') $OUT_DIR/cookies.txt"
+      else
+        local detected_browser=""
+        local b
+        for b in firefox chrome chromium brave edge; do
+          if has_browser_cookie_db "$b"; then
+            detected_browser="$b"
+            break
+          fi
+        done
+        if [[ -n "$detected_browser" ]]; then
+          cookie_args=(--cookies-from-browser "$detected_browser")
+          echo "$(t 'استخدام كوكيز المتصفح تلقائياً:' 'Using browser cookies automatically:') $detected_browser"
+        fi
+      fi
+
+      local -a drm_probe_args=()
+      if (( ${#cookie_args[@]} > 0 )); then
+        drm_probe_args=("${cookie_args[@]}")
+      fi
+      if yt_url_has_drm "$course_url" "${drm_probe_args[@]}"; then
+        echo "$(t 'تم اكتشاف محتوى Udemy محمي بـ DRM — سيتم التحميل عبر dn-drm.' 'DRM-protected Udemy content detected — downloading via dn-drm.')"
+        save_meta "$sdir" "drm" "$target" "$ts" "$saved_extra"
+        run_dn_drm "$sdir" "$course_url" "${saved_extra:-}" "${drm_probe_args[@]}" || rc=$?
+      else
+        local -a ud_args=(
+          "${cookie_args[@]}"
+          -f "bv*+ba/b"
+          --merge-output-format mp4
+          --yes-playlist
+          --no-overwrites
+          --download-archive "$sdir/udemy.archive"
+          --all-subs --embed-subs
+          --write-description
+          --write-thumbnail
+          --continue
+          --part
+          --ignore-errors
+          --retries "$DN_RETRIES"
+          --fragment-retries "$DN_RETRIES"
+          --paths "temp:$sdir"
+          -P "$OUT_DIR"
+          -o "%(playlist_title|Udemy)s/%(chapter_number|00)02d - %(chapter|Section)s/%(playlist_index|000)03d - %(title)s.%(ext)s"
+        )
+        run_ytdlp_clean "$ytdlp_bin" "${ud_args[@]}" -- "$course_url" || rc=$?
+      fi
+      ;;
+    yt)
+      local ytdlp_bin
+      if ! ytdlp_bin="$(get_ytdlp_bin)"; then
+        echo "$(t 'خطأ: لم يتم العثور على yt-dlp. شغّل ./install.sh لتثبيته.' 'Error: yt-dlp not found. Run ./install.sh to install it.')" >&2
+        exit 1
+      fi
+      if yt_url_has_drm "$target"; then
+        echo "$(t 'تم اكتشاف فيديو محمي بـ DRM — سيتم التحميل عبر dn-drm.' 'DRM-protected video detected — downloading via dn-drm.')"
+        save_meta "$sdir" "drm" "$target" "$ts" "$saved_extra"
+        run_dn_drm "$sdir" "$target" "${saved_extra:-}" || rc=$?
+      else
+        if [[ -n "$saved_extra" ]]; then
+          SELECTED_YT_FMT="$saved_extra"
+          echo "$(t 'استكمال تحميل الفيديو بنفس الدقة المختارة سابقاً:' 'Resuming video with saved format:') $SELECTED_YT_FMT"
+        elif [[ -n "${DN_FORMAT:-}" && "$DN_FORMAT" != "bv*+ba/b" ]]; then
+          SELECTED_YT_FMT="$DN_FORMAT"
+          save_meta "$sdir" "$kind" "$target" "$ts" "$SELECTED_YT_FMT"
+        else
+          SELECTED_YT_FMT="bv*+ba/b"
+          inspect_video_formats "$target" || true
+          save_meta "$sdir" "$kind" "$target" "$ts" "$SELECTED_YT_FMT"
+        fi
+        local -a yt_args=(
+          -f "$SELECTED_YT_FMT"
+          --merge-output-format mp4
+          --continue
+          --part
+          --retries "$DN_RETRIES"
+          --fragment-retries "$DN_RETRIES"
+          --paths "temp:$sdir"
+          -P "$OUT_DIR"
+        )
+        append_global_ytdlp_auth_args yt_args
+        run_session_ytdlp_with_retry "$ytdlp_bin" "$target" "$explicit_proxy" "$auto_proxy_active" "${yt_args[@]}" || rc=$?
+      fi
+      ;;
+    video)
+      local ytdlp_bin
+      if ! ytdlp_bin="$(get_ytdlp_bin)"; then
+        echo "$(t 'خطأ: لم يتم العثور على yt-dlp. شغّل ./install.sh لتثبيته.' 'Error: yt-dlp not found. Run ./install.sh to install it.')" >&2
+        exit 1
+      fi
+      local vfmt="${saved_extra:-$DN_FORMAT}"
+      if [[ -z "$saved_extra" ]]; then
+        if [[ -t 0 && "$DN_FORMAT" == "bv*+ba/b" ]]; then
+          inspect_video_formats "$target" || true
+          vfmt="${SELECTED_YT_FMT:-bv*+ba/b}"
+        fi
+        save_meta "$sdir" "$kind" "$target" "$ts" "$vfmt"
+      fi
+      local -a vargs=(
+        --no-playlist
+        -f "$vfmt"
+        --merge-output-format mp4
+        --continue
+        --part
+        --retries "$DN_RETRIES"
+        --fragment-retries "$DN_RETRIES"
+        --paths "temp:$sdir"
+        -P "$OUT_DIR"
+      )
+      append_global_ytdlp_auth_args vargs
+      run_session_ytdlp_with_retry "$ytdlp_bin" "$target" "$explicit_proxy" "$auto_proxy_active" "${vargs[@]}" || rc=$?
+      ;;
+    audio)
+      local ytdlp_bin
+      if ! ytdlp_bin="$(get_ytdlp_bin)"; then
+        echo "$(t 'خطأ: لم يتم العثور على yt-dlp. شغّل ./install.sh لتثبيته.' 'Error: yt-dlp not found. Run ./install.sh to install it.')" >&2
+        exit 1
+      fi
+      local -a aargs=(
+        --no-playlist
+        -f "ba/b"
+        -x
+        --audio-format "$DN_AUDIO_FORMAT"
+        --audio-quality 0
+        --embed-metadata
+        --continue
+        --part
+        --retries "$DN_RETRIES"
+        --fragment-retries "$DN_RETRIES"
+        --paths "temp:$sdir"
+        -P "$OUT_DIR"
+      )
+      append_global_ytdlp_auth_args aargs
+      run_session_ytdlp_with_retry "$ytdlp_bin" "$target" "$explicit_proxy" "$auto_proxy_active" "${aargs[@]}" || rc=$?
+      ;;
+    drm)
+      run_dn_drm "$sdir" "$target" "${saved_extra:-}" || rc=$?
+      ;;
+    git)
+      local repo_url="${target%/}"
+      [[ "$repo_url" != *.git ]] && repo_url="${repo_url}.git"
+      local repo_name
+      repo_name="$(basename "$repo_url" .git)"
+      if [[ -d "$OUT_DIR/$repo_name/.git" ]]; then
+        echo "$(t 'جارٍ فحص وتحديث المستودع المحلي...' 'Checking and updating local repository...')"
+        git -C "$OUT_DIR/$repo_name" fsck --quick || true
+        git -C "$OUT_DIR/$repo_name" pull --ff-only || rc=$?
+      else
+        git clone -- "$repo_url" "$OUT_DIR/$repo_name" || rc=$?
+      fi
+      ;;
+    torrent)
+      local t_sel_file="$sdir/torrent_selection"
+      local t_meta_file="$sdir/meta.torrent"
+      if ! inspect_and_select_torrent "$target" "$sdir"; then
+        return 1
+      fi
+      local t_select_csv=""
+      [[ -s "$t_sel_file" ]] && t_select_csv="$(cat "$t_sel_file")"
+      local -a t_args=(
+        "${aria_args[@]}"
+        --file-allocation=none
+        --bt-remove-unselected-file=true
+        --seed-time=0
+        --enable-dht=true
+        --enable-dht6=true
+        --bt-enable-lpd=true
+      )
+      if [[ -n "$t_select_csv" ]]; then
+        t_args+=(--select-file="$t_select_csv")
+        echo "$(t 'تحميل الملفات المختارة من التورنت:' 'Downloading selected torrent files:') $t_select_csv"
+      fi
+      if [[ -s "$sdir/aria2.session" ]]; then
+        aria2c "${t_args[@]}" --input-file="$sdir/aria2.session" || rc=$?
+      elif [[ -s "$t_meta_file" ]]; then
+        aria2c "${t_args[@]}" -- "$t_meta_file" || rc=$?
+      else
+        aria2c "${t_args[@]}" --follow-torrent=mem -- "$target" || rc=$?
+      fi
+      if (( rc == 0 )) && [[ -s "$sdir/torrent_unselected.txt" ]]; then
+        local urel full_u
+        local removed_unsel=0
+        while IFS= read -r urel; do
+          [[ -n "$urel" ]] || continue
+          urel="${urel#./}"
+          full_u="$OUT_DIR/$urel"
+          if [[ -f "$full_u" ]]; then
+            rm -f -- "$full_u"
+            removed_unsel=$((removed_unsel + 1))
+          fi
+        done < "$sdir/torrent_unselected.txt"
+        if (( removed_unsel > 0 )); then
+          if [[ "$UI_LANG" == "en" ]]; then
+            echo "Automatically removed $removed_unsel unselected file(s) (shared piece leftovers)."
+          else
+            echo "تم تلقائياً حذف $removed_unsel ملف غير مختار (بقايا القطع المشتركة)."
+          fi
+        fi
+      fi
+      ;;
+    direct)
+      download_direct_session "$target" "$sdir" || rc=$?
+      ;;
+    web)
+      local ytdlp_bin="" got_media=0
+      if ytdlp_bin="$(get_ytdlp_bin)"; then
+        local -a webargs=(
+          --no-playlist
+          -f "$DN_FORMAT"
+          --merge-output-format mp4
+          --continue
+          --part
+          --retries "$DN_RETRIES"
+          --fragment-retries "$DN_RETRIES"
+          --paths "temp:$sdir"
+          -P "$OUT_DIR"
+        )
+        append_global_ytdlp_auth_args webargs
+        echo "$(t 'موقع غير معروف — تجربة yt-dlp أولاً ثم التحميل المباشر عند الفشل.' 'Unknown site — trying yt-dlp first, falling back to direct download on failure.')"
+        if run_ytdlp_clean "$ytdlp_bin" "${webargs[@]}" -- "$target"; then
+          got_media=1
+        else
+          echo "$(t 'تعذّر استخراج الفيديو عبر yt-dlp — التحويل إلى التحميل المباشر.' 'yt-dlp could not extract media — falling back to direct download.')" >&2
+        fi
+      fi
+      if (( got_media == 0 )); then
+        download_direct_session "$target" "$sdir" || rc=$?
+      fi
+      ;;
+    spotify)
+      run_spotify_command -o "$OUT_DIR" -- "$target" || rc=$?
+      ;;
+    cn)
+      local cn_bin
+      if ! cn_bin="$(get_dn_cn_bin)"; then
+        echo "$(t 'خطأ: لم يتم العثور على المكوّن الداخلي dn-cn. شغّل ./install.sh لتثبيته.' 'Error: internal helper dn-cn not found. Run ./install.sh to install it.')" >&2
+        exit 1
+      fi
+      local -a cnargs=(-o "$OUT_DIR")
+      if [[ -n "${SITE_PROFILE[format]:-}" ]]; then
+        cnargs+=(-q "${SITE_PROFILE[format]}")
+      fi
+      if [[ "${DN_SUBS:-0}" == "1" ]]; then
+        cnargs+=(--subs)
+      fi
+      if [[ -n "${SITE_PROFILE[sub_langs]:-}" ]]; then
+        cnargs+=(--sub-langs "${SITE_PROFILE[sub_langs]}")
+      fi
+      "$cn_bin" "${cnargs[@]}" -- "$target" || rc=$?
+      ;;
+    *)
+      echo "$(t 'خطأ: نوع جلسة غير معروف:' 'Error: unknown session kind:') $kind" >&2
+      exit 1
+      ;;
+  esac
+
+  if (( rc == 0 )); then
+    mark_session_done "$sid"
+  else
+    local has_payload=0
+    while IFS= read -r -d '' _; do
+      has_payload=1
+      break
+    done < <(find "$sdir" -mindepth 1 ! -path "$sdir/meta" -print0 2>/dev/null)
+    if (( has_payload == 0 )); then
+      rm -rf -- "$sdir"
+      if [[ -f "$LATEST_FILE" && "$(cat "$LATEST_FILE" 2>/dev/null || true)" == "$sid" ]]; then
+        rm -f -- "$LATEST_FILE"
+      fi
+      if [[ "$UI_LANG" == "en" ]]; then
+        echo "Download failed before any media was saved; empty session removed."
+      else
+        echo "فشل التحميل قبل حفظ أي وسائط؛ تم حذف الجلسة الفارغة."
+      fi
+      return "$rc"
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+      echo "Session and partial data saved [$sid]. Check & resume later with: dn start down"
+    else
+      echo "تم حفظ الجلسة والجزء المحمّل [$sid] ليتم فحصه واستكماله لاحقاً عبر: dn start down"
+    fi
+    return "$rc"
+  fi
+}
+
+delete_session_files() {
+  local sdir="$1"
+  local kind target rel line full_path fname
+  kind="$(sed -n '1p' "$sdir/meta" 2>/dev/null || true)"
+  target="$(sed -n '2p' "$sdir/meta" 2>/dev/null || true)"
+
+  # 1) Folder selection files
+  if [[ -s "$sdir/folder_selection.tsv" ]]; then
+    while IFS=$'\t' read -r rel _; do
+      [[ -n "$rel" ]] || continue
+      full_path="$OUT_DIR/$rel"
+      [[ -e "$full_path" ]] && rm -rf -- "$full_path"
+      [[ -e "${full_path}.aria2" ]] && rm -f -- "${full_path}.aria2"
+    done < "$sdir/folder_selection.tsv"
+  fi
+
+  # 2) Torrent files (from meta.torrent via aria2c --show-files)
+  if [[ -s "$sdir/meta.torrent" ]]; then
+    local top_dir=""
+    while IFS= read -r rel; do
+      [[ -n "$rel" ]] || continue
+      rel="${rel#./}"
+      full_path="$OUT_DIR/$rel"
+      [[ -e "$full_path" ]] && rm -rf -- "$full_path"
+      [[ -e "${full_path}.aria2" ]] && rm -f -- "${full_path}.aria2"
+      top_dir="${rel%%/*}"
+    done < <(aria2c --show-files "$sdir/meta.torrent" 2>/dev/null | python3 -c '
+import re, sys
+for line in sys.stdin:
+    m = re.match(r"^\s*\d+\|(.+)$", line)
+    if m:
+        print(m.group(1).strip())
+' 2>/dev/null || true)
+    if [[ -n "$top_dir" && -d "$OUT_DIR/$top_dir" ]]; then
+      [[ -e "$OUT_DIR/$top_dir.aria2" ]] && rm -f -- "$OUT_DIR/$top_dir.aria2"
+      rmdir --ignore-fail-on-non-empty "$OUT_DIR/$top_dir" 2>/dev/null || true
+    fi
+  fi
+
+  # 3) aria2.session out= hints or direct URL basename
+  if [[ -s "$sdir/aria2.session" ]]; then
+    while IFS= read -r line; do
+      if [[ "$line" =~ ^[[:space:]]*out=(.+)$ ]]; then
+        fname="${BASH_REMATCH[1]}"
+        [[ -e "$OUT_DIR/$fname" ]] && rm -rf -- "${OUT_DIR:?}/${fname:?}"
+        [[ -e "$OUT_DIR/$fname.aria2" ]] && rm -f -- "$OUT_DIR/$fname.aria2"
+      fi
+    done < "$sdir/aria2.session"
+  fi
+
+  if [[ "$kind" == "direct" && -n "$target" ]]; then
+    fname="$(basename "${target%%\?*}")"
+    if [[ -n "$fname" && "$fname" != "/" && "$fname" != "." ]]; then
+      [[ -e "$OUT_DIR/$fname" ]] && rm -rf -- "${OUT_DIR:?}/${fname:?}"
+      [[ -e "$OUT_DIR/$fname.aria2" ]] && rm -f -- "$OUT_DIR/$fname.aria2"
+    fi
+  fi
+
+  # 4) DRM outputs recorded by dn-drm
+  if [[ "$kind" == "drm" ]]; then
+    if [[ -s "$sdir/output_paths" ]]; then
+      while IFS= read -r full_path; do
+        [[ -n "$full_path" ]] || continue
+        [[ -e "$full_path" ]] && rm -rf -- "$full_path"
+        [[ -e "${full_path}.aria2" ]] && rm -f -- "${full_path}.aria2"
+      done < "$sdir/output_paths"
+    fi
+    rm -rf -- "$sdir/work"
+  fi
+
+  # 5) Git cloned repo directory
+  if [[ "$kind" == "git" && -n "$target" ]]; then
+    local repo_url="${target%/}"
+    repo_url="${repo_url%.git}"
+    local repo_name
+    repo_name="$(basename "$repo_url")"
+    if [[ -n "$repo_name" && -d "$OUT_DIR/$repo_name/.git" ]]; then
+      rm -rf -- "${OUT_DIR:?}/${repo_name:?}"
+    fi
+  fi
+
+  # 6) YouTube video file matching video ID in OUT_DIR
+  if [[ ( "$kind" == "yt" || "$kind" == "video" || "$kind" == "audio" ) && -n "$target" ]]; then
+    local vid=""
+    if [[ "$target" =~ youtu\.be/([A-Za-z0-9_-]{6,}) ]]; then
+      vid="${BASH_REMATCH[1]}"
+    elif [[ "$target" =~ [?\&]v=([A-Za-z0-9_-]{6,}) ]]; then
+      vid="${BASH_REMATCH[1]}"
+    fi
+    if [[ -n "$vid" ]]; then
+      find "$OUT_DIR" -maxdepth 1 -type f -name "*\[${vid}\]*" -delete 2>/dev/null || true
+    fi
+  fi
+}
+
+remove_session_by_index() {
+  local expr="${*:-}"
+  expr="${expr#"${expr%%[![:space:]]*}"}"
+  expr="${expr%"${expr##*[![:space:]]}"}"
+
+  if [[ -z "$expr" ]]; then
+    echo "$(t 'الاستخدام: dn rm <رقم> | dn rm <من-إلى> (مثال: 2-4) | dn rm all' 'Usage: dn rm <num> | dn rm <start-end> (e.g. 2-4) | dn rm all')" >&2
+    exit 1
+  fi
+
+  local -a dirs=()
+  get_session_dirs dirs
+
+  if [[ "${#dirs[@]}" -eq 0 ]]; then
+    echo "$(t 'لا توجد جلسات محفوظة.' 'No saved sessions.')" >&2
+    exit 1
+  fi
+
+  local expr_lc="${expr,,}"
+  local -a indices=()
+  local sel_str
+  sel_str="$(python3 - "$expr_lc" "${#dirs[@]}" <<'PY'
+import re, sys
+
+expr = sys.argv[1].strip()
+total = int(sys.argv[2])
+
+expr = re.sub(r'([!-])\s+', r'\1', expr)
+expr = re.sub(r',\s*([!-])', r' \1', expr)
+groups = [g for g in re.split(r'\s+', expr) if g]
+
+included = set()
+excluded = set()
+
+def expand_part(part):
+    m = re.match(r'^(\d+)-(\d+)$', part)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > b:
+            a, b = b, a
+        return [k for k in range(a, b + 1) if 1 <= k <= total]
+    if re.match(r'^\d+$', part):
+        k = int(part)
+        return [k] if 1 <= k <= total else []
+    return None
+
+valid = True
+for g in groups:
+    is_excl = g.startswith('!') or g.startswith('-')
+    body = g[1:] if is_excl else g
+    target = excluded if is_excl else included
+    for item in body.split(','):
+        item = item.strip()
+        if not item:
+            continue
+        if item == 'all':
+            target.update(range(1, total + 1))
+        else:
+            res = expand_part(item)
+            if res is None:
+                valid = False
+                break
+            target.update(res)
+    if not valid:
+        break
+
+if not valid:
+    sys.exit(2)
+
+if not included and excluded:
+    included.update(range(1, total + 1))
+
+final = sorted(included - excluded)
+print(' '.join(str(x) for x in final))
+PY
+)" || {
+    echo "$(t 'صيغة غير صالحة. الاستخدام: dn rm <رقم> | dn rm 2-4 | dn rm all' 'Invalid syntax. Usage: dn rm <num> | dn rm 2-4 | dn rm all')" >&2
+    exit 1
+  }
+
+  if [[ -n "$sel_str" ]]; then
+    read -r -a indices <<< "$sel_str"
+  fi
+
+  if [[ "${#indices[@]}" -eq 0 ]]; then
+    if [[ "$UI_LANG" == "en" ]]; then
+      echo "No matching sessions to remove (available: 1 to ${#dirs[@]})." >&2
+    else
+      echo "لا توجد جلسات مطابقة للحذف (المتاح: 1 إلى ${#dirs[@]})." >&2
+    fi
+    exit 1
+  fi
+
+  local del_mode="1"
+  if [[ "$UI_LANG" == "en" ]]; then
+    echo "Delete options:"
+    echo "  1) Delete session ONLY (keep downloaded files)"
+    echo "  2) Delete session AND downloaded files"
+    echo "  3) Cancel"
+    read -r -p "Your choice (1/2/3) [Enter=1]: " del_mode
+  else
+    echo "خيارات الحذف:"
+    echo "  1) حذف الجلسة فقط (مع بقاء الملفات المحمّلة)"
+    echo "  2) حذف الجلسة مع الملفات المحمّلة"
+    echo "  3) إلغاء"
+    read -r -p "اختيارك (1/2/3) [Enter=1]: " del_mode
+  fi
+  del_mode="${del_mode:-1}"
+  case "$del_mode" in
+    1|2) ;;
+    *)
+      echo "$(t 'تم إلغاء عملية الحذف.' 'Delete cancelled.')"
+      return 0
+      ;;
+  esac
+
+  local latest_id=""
+  [[ -f "$LATEST_FILE" ]] && latest_id="$(cat "$LATEST_FILE" 2>/dev/null || true)"
+
+  local idx chosen sid
+  for idx in "${indices[@]}"; do
+    chosen="${dirs[$((idx - 1))]}"
+    sid="$(basename "$chosen")"
+    if [[ "$del_mode" == "2" ]]; then
+      delete_session_files "$chosen"
+    fi
+    rm -rf "$chosen"
+    if [[ -n "$latest_id" && "$latest_id" == "$sid" ]]; then
+      rm -f "$LATEST_FILE"
+      latest_id=""
+    fi
+    if [[ "$UI_LANG" == "en" ]]; then
+      if [[ "$del_mode" == "2" ]]; then
+        printf 'Removed session #%s [%s] and its downloaded files.\n' "$idx" "$sid"
+      else
+        printf 'Removed session #%s [%s] only (files kept).\n' "$idx" "$sid"
+      fi
+    else
+      if [[ "$del_mode" == "2" ]]; then
+        printf 'تم حذف الجلسة رقم %s [%s] مع ملفاتها المحمّلة.\n' "$idx" "$sid"
+      else
+        printf 'تم حذف الجلسة رقم %s [%s] فقط (تم الإبقاء على الملفات).\n' "$idx" "$sid"
+      fi
+    fi
+  done
+
+  if (( ${#indices[@]} > 1 )); then
+    if [[ "$UI_LANG" == "en" ]]; then
+      printf 'Total sessions removed: %d\n' "${#indices[@]}"
+    else
+      printf 'إجمالي الجلسات المحذوفة: %d\n' "${#indices[@]}"
+    fi
+  fi
+}
+
+list_sessions() {
+  local -a dirs=()
+  get_session_dirs dirs
+
+  if [[ "${#dirs[@]}" -eq 0 ]]; then
+    echo "$(t 'لا توجد جلسات في حالة الانتظار.' 'No pending sessions.')"
+    return 0
+  fi
+
+  local latest_id=""
+  [[ -f "$LATEST_FILE" ]] && latest_id="$(cat "$LATEST_FILE" 2>/dev/null || true)"
+  local latest_tag
+  latest_tag="$(t '[الأخيرة]' '[latest]')"
+  local i=0 d sid kind target display_target ts fmt info t_sel
+  for d in "${dirs[@]}"; do
+    i=$((i + 1))
+    sid="$(basename "$d")"
+    kind="$(sed -n '1p' "$d/meta")"
+    target="$(sed -n '2p' "$d/meta")"
+    display_target="$(truncate_url "$target" 127)"
+    ts="$(sed -n '3p' "$d/meta")"
+    fmt="$(sed -n '4p' "$d/meta")"
+    info=""
+    [[ -n "$fmt" ]] && info+=" [fmt:$fmt]"
+    if [[ -s "$d/torrent_selection" ]]; then
+      t_sel="$(cat "$d/torrent_selection")"
+      info+=" [files:$t_sel]"
+    fi
+    [[ "$sid" == "$latest_id" ]] && info+=" $latest_tag"
+    printf '%d) [%s] (%s)%s %s  -- %s\n' "$i" "$sid" "$kind" "$info" "$ts" "$display_target"
+  done
+}
+
+clean_sessions() {
+  local mode="${1:-}"
+  local dry_run=0
+  case "$mode" in
+    "") dry_run=0 ;;
+    --dry-run) dry_run=1 ;;
+    *)
+      echo "$(t 'خيار غير معروف:' 'Unknown option:') $mode" >&2
+      echo "$(t 'الاستخدام: dn clean [--dry-run]' 'Usage: dn clean [--dry-run]')" >&2
+      exit 1
+      ;;
+  esac
+
+  local removed=0
+  local ng_set=0
+  shopt -q nullglob && ng_set=1 || true
+  shopt -s nullglob
+
+  local d reason target
+  for d in "$SESSIONS_DIR"/*; do
+    [[ -d "$d" ]] || continue
+    reason=""
+    if [[ ! -f "$d/meta" ]]; then
+      reason="missing meta"
+    else
+      target="$(sed -n '2p' "$d/meta" 2>/dev/null || true)"
+      if [[ -z "$target" ]]; then
+        reason="empty target"
+      elif [[ -f "$d/aria2.session" && ! -s "$d/aria2.session" ]]; then
+        reason="empty aria2.session"
+      fi
+    fi
+    if [[ -n "$reason" ]]; then
+      if [[ "$dry_run" -eq 1 ]]; then
+        printf '[dry-run] would remove %s (%s)\n' "$(basename "$d")" "$reason"
+      else
+        rm -rf "$d"
+        printf 'removed %s (%s)\n' "$(basename "$d")" "$reason"
+        removed=$((removed + 1))
+      fi
+    fi
+  done
+
+  (( ng_set == 0 )) && shopt -u nullglob || true
+
+  if [[ "$dry_run" -eq 0 && -f "$LATEST_FILE" ]]; then
+    local latest_id
+    latest_id="$(cat "$LATEST_FILE" 2>/dev/null || true)"
+    [[ -n "$latest_id" && -d "$SESSIONS_DIR/$latest_id" ]] || rm -f "$LATEST_FILE"
+  fi
+
+  if [[ "$dry_run" -eq 0 ]]; then
+    if [[ "$UI_LANG" == "en" ]]; then
+      printf 'Cleanup complete: removed %d session(s).\n' "$removed"
+    else
+      printf 'تم التنظيف: حُذفت %d جلسة.\n' "$removed"
+    fi
+  fi
+}
+
+pick_and_resume() {
+  local -a dirs=()
+  get_session_dirs dirs
+
+  if [[ "${#dirs[@]}" -eq 0 ]]; then
+    echo "$(t 'لا توجد جلسات غير مكتملة لاستئنافها.' 'No incomplete sessions to resume.')" >&2
+    exit 1
+  fi
+
+  local latest_id=""
+  [[ -f "$LATEST_FILE" ]] && latest_id="$(cat "$LATEST_FILE" 2>/dev/null || true)"
+  local latest_tag
+  latest_tag="$(t '[الأخيرة]' '[latest]')"
+  echo "$(t 'الجلسات في حالة الانتظار:' 'Pending sessions:')"
+  local idx=1 d sid fmt info t_sel display_target
+  for d in "${dirs[@]}"; do
+    sid="$(basename "$d")"
+    fmt="$(sed -n '4p' "$d/meta")"
+    info=""
+    [[ -n "$fmt" ]] && info+=" [fmt:$fmt]"
+    if [[ -s "$d/torrent_selection" ]]; then
+      t_sel="$(cat "$d/torrent_selection")"
+      info+=" [files:$t_sel]"
+    fi
+    [[ "$sid" == "$latest_id" ]] && info+=" $latest_tag"
+    display_target="$(truncate_url "$(sed -n '2p' "$d/meta")" 127)"
+    printf '  %d) [%s] %s%s — %s\n' "$idx" "$sid" "$(sed -n '1p' "$d/meta")" "$info" "$display_target"
+    idx=$((idx + 1))
+  done
+
+  read -r -p "$(t 'اختر رقم الجلسة للاستئناف (أو Enter للأخيرة): ' 'Select session number to resume (or Enter for latest): ')" choice
+  local chosen_dir
+  if [[ -z "$choice" ]]; then
+    if [[ -f "$LATEST_FILE" ]]; then
+      local lid
+      lid="$(cat "$LATEST_FILE" 2>/dev/null || true)"
+      if [[ -n "$lid" && -f "$SESSIONS_DIR/$lid/meta" ]]; then
+        chosen_dir="$SESSIONS_DIR/$lid"
+      else
+        chosen_dir="${dirs[-1]}"
+      fi
+    else
+      chosen_dir="${dirs[-1]}"
+    fi
+  else
+    if [[ ! "$choice" =~ ^[1-9][0-9]*$ ]] || (( choice > ${#dirs[@]} )); then
+      if [[ "$UI_LANG" == "en" ]]; then
+        echo "Invalid choice (available: 1 to ${#dirs[@]})." >&2
+      else
+        echo "اختيار غير صالح (المتاح: 1 إلى ${#dirs[@]})." >&2
+      fi
+      exit 1
+    fi
+    chosen_dir="${dirs[$((choice - 1))]}"
+  fi
+
+  run_session "$(basename "$chosen_dir")" "$(sed -n '1p' "$chosen_dir/meta")" "$(sed -n '2p' "$chosen_dir/meta")"
+}
+
+# Handle explicit language switch before first-run prompt
+if [[ "${1:-}" == "lang" ]]; then
+  case "${2:-}" in
+    ar|arabic)
+      UI_LANG="ar"
+      printf 'ar\n' > "$LANG_FILE"
+      echo "تم حفظ اللغة: العربية"
+      ;;
+    en|english)
+      UI_LANG="en"
+      printf 'en\n' > "$LANG_FILE"
+      echo "Language saved: English"
+      ;;
+    "")
+      choose_lang_prompt
+      ;;
+    *)
+      echo "Usage: dn lang [ar|en]" >&2
+      exit 1
+      ;;
+  esac
+  exit 0
+fi
+
+# Prompt once on first use
+ensure_lang
+
+case "${1:-}" in
+  "")
+    usage
+    exit 1
+    ;;
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+  list)
+    list_sessions
+    exit 0
+    ;;
+  spotify|spo|music)
+    shift
+    run_spotify_command "$@"
+    exit $?
+    ;;
+  get)
+    shift
+    run_get_command "$@"
+    exit $?
+    ;;
+  batch)
+    shift
+    run_batch_command "$@"
+    exit $?
+    ;;
+  info)
+    shift
+    run_info_command "$@"
+    exit $?
+    ;;
+  config)
+    shift
+    run_config_command "$@"
+    exit $?
+    ;;
+  doctor)
+    shift
+    run_doctor_command "$@"
+    exit $?
+    ;;
+  rm)
+    shift
+    remove_session_by_index "$@"
+    exit 0
+    ;;
+  clean)
+    clean_sessions "${2:-}"
+    exit 0
+    ;;
+  start)
+    if [[ "${2:-}" == "down" ]]; then
+      pick_and_resume
+      exit 0
+    else
+      echo "$(t 'الاستخدام: dn start down' 'Usage: dn start down')" >&2
+      exit 1
+    fi
+    ;;
+  drm)
+    shift
+    if [[ $# -eq 0 ]]; then
+      echo "$(t 'الاستخدام: dn drm "<رابط>" [خيارات dn-drm]' 'Usage: dn drm "<url>" [dn-drm options]')" >&2
+      exit 1
+    fi
+    for arg in "$@"; do
+      if [[ "$arg" == -* ]]; then
+        if ! drm_bin="$(get_dn_drm_bin)"; then
+          echo "$(t 'خطأ: لم يتم العثور على المكوّن الداخلي dn-drm. شغّل ./install.sh لتثبيته.' 'Error: internal helper dn-drm not found. Run ./install.sh to install it.')" >&2
+          exit 1
+        fi
+        exec "$drm_bin" "$@"
+      fi
+    done
+    url="$(sanitize_url "$1")"
+    sid="$(hash_id "drm:$url")"
+    if [[ -n "${2:-}" ]]; then
+      mkdir -p "$SESSIONS_DIR/$sid"
+      printf '%s\n%s\n%s\n%s\n' "drm" "$url" "$(date -Iseconds)" "$2" > "$SESSIONS_DIR/$sid/meta"
+    fi
+    run_session "$sid" "drm" "$url"
+    exit $?
+    ;;
+  update)
+    target="${2:-all}"
+    channel="${3:-stable}"
+    case "$target" in
+      yt-dlp|ytdlp)
+        update_ytdlp_bin "$channel" || exit 1
+        ;;
+      drm|widevine)
+        update_pywidevine || exit 1
+        ;;
+      spotify|zotify)
+        install_zotify_backend 1 || exit 1
+        ;;
+      all)
+        update_ytdlp_bin "$channel" || exit 1
+        update_pywidevine || exit 1
+        ;;
+      *)
+        echo "$(t 'الاستخدام: dn update [yt-dlp|drm|spotify|all] [nightly]' 'Usage: dn update [yt-dlp|drm|spotify|all] [nightly]')" >&2
+        exit 1
+        ;;
+    esac
+    exit 0
+    ;;
+  site)
+    [[ -n "${2:-}" ]] || { echo "$(t 'أدخل رابط الموقع بعد site' 'Provide a website URL after site')" >&2; exit 1; }
+    url="$(sanitize_url "$2")"
+    sid="$(hash_id "site:$url")"
+    run_session "$sid" "site" "$url"
+    exit $?
+    ;;
+  video)
+    shift
+    run_media_command video "$@"
+    exit $?
+    ;;
+  audio)
+    shift
+    run_media_command audio "$@"
+    exit $?
+    ;;
+  file|files)
+    shift
+    run_file_command "$@"
+    exit $?
+    ;;
+  udemy)
+    shift
+    if [[ -z "${1:-}" ]]; then
+      echo "$(t 'الاستخدام: dn udemy "<رابط الدورة>" [خيارات dn-udemy]' 'Usage: dn udemy "<course url>" [dn-udemy options]')" >&2
+      exit 1
+    fi
+    if ! udemy_bin="$(get_dn_udemy_bin)"; then
+      echo "$(t 'خطأ: لم يتم العثور على المكوّن الداخلي dn-udemy. شغّل ./install.sh لتثبيته.' 'Error: internal helper dn-udemy not found. Run ./install.sh to install it.')" >&2
+      exit 1
+    fi
+    exec "$udemy_bin" "$@"
+    ;;
+  sr|search)
+    shift
+    if [[ -z "${1:-}" ]]; then
+      echo "$(t 'الاستخدام: dn sr "<اسم الدورة أو الرابط>" [خيارات dn-sr]' 'Usage: dn sr "<course name or URL>" [dn-sr options]')" >&2
+      exit 1
+    fi
+    if ! sr_bin="$(get_dn_sr_bin)"; then
+      echo "$(t 'خطأ: لم يتم العثور على المكوّن الداخلي dn-sr. شغّل ./install.sh لتثبيته.' 'Error: internal helper dn-sr not found. Run ./install.sh to install it.')" >&2
+      exit 1
+    fi
+    exec "$sr_bin" "$@"
+    ;;
+  cn|cinemana|cn-download)
+    shift
+    if [[ -z "${1:-}" ]]; then
+      echo "$(t 'الاستخدام: dn cn "<اسم أو رابط Cinemana>" [--pick N] [--quality 1080] [--episodes 1-5] | --sessions | --resume latest' 'Usage: dn cn "<name or Cinemana URL>" [--pick N] [--quality 1080] [--episodes 1-5] | --sessions | --resume latest')" >&2
+      exit 1
+    fi
+    if ! cn_bin="$(get_dn_cn_bin)"; then
+      echo "$(t 'خطأ: لم يتم العثور على المكوّن الداخلي dn-cn. شغّل ./install.sh لتثبيته.' 'Error: internal helper dn-cn not found. Run ./install.sh to install it.')" >&2
+      exit 1
+    fi
+    exec "$cn_bin" "$@"
+    ;;
+  --fresh)
+    [[ -n "${2:-}" ]] || { echo "$(t 'أدخل الرابط بعد --fresh' 'Provide a URL after --fresh')" >&2; exit 1; }
+    url="$(sanitize_url "$2")"
+    kind="$(detect_kind "$url")"
+    sid="$(new_unique_sid "$url")"
+    run_session "$sid" "$kind" "$url"
+    exit $?
+    ;;
+  -*)
+    case "${1:-}" in
+      --video|--audio|--file|--direct|--site|--git|--torrent|-m|--mode|-f|--format|-o|--out|--out-dir|--output-dir|--audio-format|--playlist|--no-playlist|--subs|--subtitles|--no-subs|--sub-langs|--cookies|--cookies-from-browser|--proxy|--retries|--seen|--download-archive|--ytdlp-archive|--archive|--dry-run|-n|--json|-j)
+        run_get_command "$@"
+        exit $?
+        ;;
+    esac
+    echo "$(t 'خيار غير معروف:' 'Unknown option:') $1" >&2
+    usage >&2
+    exit 1
+    ;;
+  *)
+    raw_arg="${1:-}"
+    if [[ "$raw_arg" == spotify:* || "$raw_arg" =~ (open|music)\.spotify\.com/ ]]; then
+      run_spotify_command "$@"
+      exit $?
+    fi
+    if [[ "$raw_arg" == *"://"* ]]; then
+      run_get_command "$@"
+      exit $?
+    fi
+    if [[ "$raw_arg" != *"://"* && "$raw_arg" != magnet:* && "$raw_arg" != /* && ! -e "$raw_arg" ]]; then
+      if cn_bin="$(get_dn_cn_bin 2>/dev/null)"; then
+        echo "$(t 'ليس رابطاً — البحث في Cinemana بالاسم...' 'Not a URL — searching Cinemana by name...')" >&2
+        exec "$cn_bin" "$@"
+      fi
+    fi
+    url="$(sanitize_url "$1")"
+    if [[ -z "$url" ]]; then
+      echo "$(t 'خطأ: الرابط فارغ.' 'Error: URL is empty.')" >&2
+      exit 1
+    fi
+    kind="$(detect_kind "$url")"
+    sid="$(hash_id "$url")"
+    if [[ -d "$SESSIONS_DIR/$sid" ]]; then
+      if [[ "$UI_LANG" == "en" ]]; then
+        echo "Previous session found for this URL [$sid]:"
+        echo "  [r] Resume and check downloaded part"
+        echo "  [n] Start a new separate session"
+        echo "  [c] Cancel"
+        read -r -p "Your choice (r/n/c): " ans
+      else
+        echo "توجد جلسة سابقة لهذا الرابط [$sid]:"
+        echo "  [r] استئناف وفحص الجزء المحمّل مسبقاً"
+        echo "  [n] بدء جلسة جديدة منفصلة"
+        echo "  [c] إلغاء"
+        read -r -p "اختيارك (r/n/c): " ans
+      fi
+      case "${ans:-r}" in
+        n|N) run_session "$(new_unique_sid "$url")" "$kind" "$url" ;;
+        c|C) exit 0 ;;
+        *)   run_session "$sid" "$kind" "$url" ;;
+      esac
+    else
+      run_session "$sid" "$kind" "$url"
+    fi
+    ;;
+esac

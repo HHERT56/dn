@@ -1,0 +1,9 @@
+# إعدادات aria2 الموصى بها مع نظام الجلسات المعزولة في dn
+# ملاحظة: لا تفعّل input-file أو save-session هنا لتجنب تعارض الجلسات.
+
+max-concurrent-downloads=3
+split=16
+max-connection-per-server=16
+min-split-size=1M
+file-allocation=none
+remote-time=true

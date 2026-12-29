@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+import argparse
+import concurrent.futures
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+DEFAULT_SOURCES = [
+    ("http", "https://api.proxyscrape.com/v2/?request=getproxies&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all"),
+    ("http", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"),
+    ("http", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt"),
+    ("http", "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt"),
+    ("socks5h", "https://api.proxyscrape.com/v2/?request=getproxies&protocol=socks5&timeout=10000&country=all&ssl=all&anonymity=all"),
+    ("socks5h", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"),
+    ("socks5h", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"),
+    ("socks5h", "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/socks5/data.txt"),
+]
+
+PROXY_RE = re.compile(
+    r"(?:(?P<scheme>https?|socks5h?|socks4a?)://)?"
+    r"(?:(?:[^@\s/]+)@)?"
+    r"(?P<host>(?:\d{1,3}\.){3}\d{1,3}):(?P<port>\d{2,5})"
+)
+PROXY_ENV_KEYS = (
+    "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+    "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY",
+)
+
+
+def log(message):
+    print(f"[dn-proxy] {message}", file=sys.stderr, flush=True)
+
+
+def normalized_domain(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower().strip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def cache_file_path(value):
+    if value:
+        return Path(value).expanduser()
+    env = os.environ.get("DN_PROXY_CACHE")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".config" / "aria2" / "proxy_cache.json"
+
+
+def load_cache(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"version": 1, "entries": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
+        return {"version": 1, "entries": {}}
+    return data
+
+
+def save_cache(path, data):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as exc:
+        log(f"could not write cache {path}: {exc}")
+
+
+def source_list():
+    raw = os.environ.get("DN_PROXY_SOURCES")
+    if not raw:
+        return DEFAULT_SOURCES
+    sources = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0] in ("http", "https", "socks5", "socks5h"):
+            proto = "socks5h" if parts[0] in ("socks5", "socks5h") else "http"
+            sources.append((proto, parts[1]))
+        else:
+            sources.append(("http", line))
+    return sources
+
+
+def fetch_source(item):
+    proto, url = item
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            data = response.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
+        return parse_candidates(data, proto)
+    except Exception as exc:
+        log(f"source failed: {url} ({exc})")
+        return []
+
+
+def valid_public_ip(host):
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return not (
+        address.is_private or address.is_loopback or address.is_reserved
+        or address.is_multicast or address.is_unspecified
+    )
+
+
+def parse_candidates(text, default_scheme):
+    result = []
+    seen = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = PROXY_RE.search(line)
+        if not match:
+            continue
+        host = match.group("host")
+        port = int(match.group("port"))
+        if not valid_public_ip(host) or not (0 < port < 65536):
+            continue
+        scheme = (match.group("scheme") or default_scheme).lower()
+        if scheme in ("socks5", "socks5h"):
+            scheme = "socks5h"
+        elif scheme in ("http", "https"):
+            scheme = "http"
+        else:
+            continue
+        proxy = f"{scheme}://{host}:{port}"
+        if proxy not in seen:
+            seen.add(proxy)
+            result.append(proxy)
+    return result
+
+
+def clean_env():
+    env = os.environ.copy()
+    for key in PROXY_ENV_KEYS:
+        env.pop(key, None)
+    return env
+
+
+def resolve_tool(explicit, env_key, names):
+    if explicit:
+        return explicit
+    env_value = os.environ.get(env_key)
+    if env_value:
+        return env_value
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def curl_reachable(curl_bin, url, proxy, max_time):
+    cmd = [
+        curl_bin, "-sS", "-L",
+        "--max-time", str(max_time),
+        "--connect-timeout", str(max(2, min(4, max_time))),
+        "-A", USER_AGENT,
+        "-r", "0-65535",
+        "-o", "/dev/null",
+        "-w", "%{http_code}",
+    ]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    else:
+        cmd += ["--noproxy", "*"]
+    cmd += ["--", url]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=max_time + 3, env=clean_env()
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    code = (proc.stdout or "").strip().splitlines()
+    return proc.returncode == 0 and bool(code) and code[-1] in ("200", "206")
+
+
+def ytdlp_session_ok(ytdlp_bin, url, proxy, cookie_args, max_time):
+    if not ytdlp_bin:
+        return False
+    cmd = [ytdlp_bin]
+    if proxy:
+        cmd += ["--proxy", proxy]
+    cmd += [
+        "--simulate", "--skip-download", "--no-warnings", "--no-playlist",
+        "--print", "%(id)s",
+    ]
+    cmd += cookie_args
+    cmd += ["--", url]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=max_time, env=clean_env()
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and bool((proc.stdout or "").strip())
+
+
+def validate_proxy(curl_bin, ytdlp_bin, url, proxy, cookie_args, http_timeout, session_timeout):
+    if not curl_reachable(curl_bin, url, proxy, http_timeout):
+        return False
+    return ytdlp_session_ok(ytdlp_bin, url, proxy, cookie_args, session_timeout)
+
+
+def should_skip_cached(entry, now, ttl):
+    if not isinstance(entry, dict):
+        return True
+    proxy = entry.get("proxy")
+    timestamp = entry.get("timestamp", 0)
+    if not isinstance(proxy, str) or not proxy:
+        return True
+    if not isinstance(timestamp, (int, float)):
+        return True
+    return now - timestamp > ttl
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="dn-proxy")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    find = subparsers.add_parser("find")
+    find.add_argument("--url", required=True)
+    find.add_argument("--cookies")
+    find.add_argument("--cookies-from-browser")
+    find.add_argument("--exclude", action="append", default=[])
+    find.add_argument("--cache-file")
+    find.add_argument("--ttl", type=int, default=900)
+    find.add_argument("--max-candidates", type=int, default=320)
+    find.add_argument("--workers", type=int, default=48)
+    find.add_argument("--http-timeout", type=int, default=7)
+    find.add_argument("--session-timeout", type=int, default=20)
+    find.add_argument("--no-direct", action="store_true")
+    find.add_argument("--no-cache", action="store_true")
+    find.add_argument("--ytdlp-bin")
+    args = parser.parse_args(argv)
+
+    url = args.url
+    if not url.lower().startswith(("http://", "https://")):
+        log("only http(s) URLs are supported")
+        return 1
+    domain = normalized_domain(url)
+    if not domain:
+        log("could not parse URL domain")
+        return 1
+
+    curl_bin = resolve_tool(None, "DN_CURL_BIN", ("curl",))
+    if not curl_bin:
+        log("curl not found")
+        return 1
+    ytdlp_bin = resolve_tool(args.ytdlp_bin, "DN_YTDLP_BIN", ("yt-dlp",))
+    if not ytdlp_bin:
+        log("yt-dlp not found")
+        return 1
+
+    cookie_args = []
+    if args.cookies:
+        cookie_args += ["--cookies", args.cookies]
+    if args.cookies_from_browser:
+        cookie_args += ["--cookies-from-browser", args.cookies_from_browser]
+
+    excluded = {item.strip() for item in args.exclude if item and item.strip()}
+    cache_path = cache_file_path(args.cache_file)
+    cache = load_cache(cache_path) if not args.no_cache else {"version": 1, "entries": {}}
+    cache_entry = cache.get("entries", {}).get(domain)
+    now = time.time()
+    cached_proxy = None
+    if (
+        isinstance(cache_entry, dict)
+        and not should_skip_cached(cache_entry, now, args.ttl)
+        and cache_entry.get("proxy") not in excluded
+    ):
+        cached_proxy = cache_entry["proxy"]
+
+    if cached_proxy:
+        log(f"revalidating cached proxy for {domain}: {cached_proxy}")
+        if validate_proxy(
+            curl_bin, ytdlp_bin, url, cached_proxy, cookie_args,
+            args.http_timeout, args.session_timeout,
+        ):
+            cache["entries"][domain] = {
+                "proxy": cached_proxy, "timestamp": int(time.time()), "url": url,
+            }
+            save_cache(cache_path, cache)
+            print(cached_proxy)
+            return 0
+        log("cached proxy failed validation; searching again")
+        excluded.add(cached_proxy)
+        cache.get("entries", {}).pop(domain, None)
+        save_cache(cache_path, cache)
+
+    if not args.no_direct:
+        log(f"checking direct access for {domain}")
+        if curl_reachable(curl_bin, url, None, args.http_timeout) and ytdlp_session_ok(
+            ytdlp_bin, url, None, cookie_args, args.session_timeout
+        ):
+            log("direct access is valid; no proxy needed")
+            print("DIRECT")
+            return 0
+
+    sources = source_list()
+    log(f"fetching proxies from {len(sources)} source(s)")
+    candidates = []
+    seen = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        for parsed in pool.map(fetch_source, sources):
+            for proxy in parsed:
+                if proxy not in seen and proxy not in excluded:
+                    seen.add(proxy)
+                    candidates.append(proxy)
+    if not candidates:
+        log("no proxy candidates found")
+        return 1
+    limit = max(1, args.max_candidates)
+    candidates = candidates[:limit]
+    log(f"testing {len(candidates)} candidate(s), up to {args.workers} at a time")
+
+    http_ok_total = 0
+    tested = 0
+    batch_size = max(1, args.workers)
+    fallback_http = None
+    max_session_checks = 8
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=batch_size) as pool:
+        for start in range(0, len(candidates), batch_size):
+            batch = candidates[start:start + batch_size]
+            tested += len(batch)
+            checks = pool.map(
+                lambda proxy: (proxy, curl_reachable(curl_bin, url, proxy, args.http_timeout)),
+                batch,
+            )
+            reachable = [proxy for proxy, ok in checks if ok]
+            if not reachable:
+                continue
+            http_ok_total += len(reachable)
+            if fallback_http is None:
+                fallback_http = reachable[0]
+            log(f"HTTP reachable: {len(reachable)} in tested batch (total {http_ok_total}); checking session")
+            session_pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(reachable)))
+            try:
+                futures = {
+                    session_pool.submit(
+                        ytdlp_session_ok, ytdlp_bin, url, proxy, cookie_args, args.session_timeout
+                    ): proxy
+                    for proxy in reachable[:max_session_checks]
+                }
+                for future in concurrent.futures.as_completed(futures):
+                    if future.result():
+                        proxy = futures[future]
+                        log(f"selected proxy with valid session: {proxy}")
+                        if not args.no_cache:
+                            cache.setdefault("entries", {})[domain] = {
+                                "proxy": proxy, "timestamp": int(time.time()), "url": url,
+                            }
+                            save_cache(cache_path, cache)
+                        print(proxy)
+                        return 0
+            finally:
+                session_pool.shutdown(wait=False, cancel_futures=True)
+
+    if fallback_http:
+        log(f"no session-validated proxy; using HTTP-reachable fallback: {fallback_http}")
+        print(fallback_http)
+        return 0
+    log(f"no working proxy found after testing {tested} candidate(s)")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
